@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Run from any directory; use the checkout's installed packages.
+# 在任意目录启动同输入三走廊演示：用 RViz2 的 2D Goal Pose 依次选起点、终点。
 set -eo pipefail
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 for argument in "$@"; do
   case "$argument" in
     corridor:=*|shape_mode:=*)
-      echo 'The demo always uses H3 solid voxels. Remove the corridor selector.' >&2
+      echo '同一次选点会生成 H3、W 光滑并集和 FIRI，请移除走廊选择参数。' >&2
       exit 2
       ;;
   esac

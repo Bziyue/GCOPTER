@@ -44,9 +44,9 @@ class CorridorPanel final : public rviz_common::Panel {
     auto* layout = new QVBoxLayout(content);
     layout->setContentsMargins(18, 20, 18, 18);
     layout->setSpacing(8);
-    layout->addWidget(label("GCOPTER  /  H3 · C¹", 10, "#71839a"));
-    layout->addWidget(label("H3 走廊生成", 20, "#172b43", true));
-    layout->addWidget(label("同地图 · 同路径 · 与 FIRI 对比", 10, "#71839a"));
+    layout->addWidget(label("GCOPTER  /  三走廊对照", 10, "#71839a"));
+    layout->addWidget(label("H3 · W · FIRI", 20, "#172b43", true));
+    layout->addWidget(label("同一地图、起终点与搜索路径", 10, "#71839a"));
     phase_ = label("正在连接地图…", 12, "#287eac", true);
     phase_->setWordWrap(true);
     layout->addWidget(phase_);
@@ -54,14 +54,21 @@ class CorridorPanel final : public rviz_common::Panel {
     auto* card = new QFrame;
     card->setObjectName("card");
     auto* metrics = new QVBoxLayout(card);
-    metrics->setContentsMargins(16, 16, 16, 16);
+    metrics->setContentsMargins(12, 12, 12, 12);
     metrics->setSpacing(10);
-    auto* times=new QGridLayout;
-    times->addWidget(label("H3 走廊", 10, "#b31f33"), 0, 0);
-    times->addWidget(label("FIRI 走廊",10,"#126eaa"),0,1);
-    duration_=label("—",21,"#b31f33",true);
-    firi_duration_=label("—",21,"#126eaa",true);
-    times->addWidget(duration_,1,0);times->addWidget(firi_duration_,1,1);
+    metrics->addWidget(label("生成耗时（ms）", 10, "#71839a"));
+    auto* times = new QGridLayout;
+    times->setHorizontalSpacing(4);
+    const auto addTime = [times](int column, const QString& title, const char* color) {
+        auto* value = label("—", 15, color, true);
+        times->setColumnStretch(column, 1);
+        times->addWidget(label(title, 10, color), 0, column, Qt::AlignCenter);
+        times->addWidget(value, 1, column, Qt::AlignCenter);
+        return value;
+    };
+    duration_ = addTime(0, "H3 走廊", "#b31f33");
+    w_duration_ = addTime(1, "W 光滑并集", "#118a63");
+    firi_duration_ = addTime(2, "FIRI 走廊", "#126eaa");
     metrics->addLayout(times);
     auto* detail = new QGridLayout;
     detail->setHorizontalSpacing(18);
@@ -73,16 +80,18 @@ class CorridorPanel final : public rviz_common::Panel {
     detail->addWidget(search_, 0, 1);
     detail->addWidget(label("路径长度", 10, "#71839a"), 1, 0);
     detail->addWidget(length_, 1, 1);
-    detail->addWidget(label("最小半轴", 10, "#71839a"), 2, 0);
+    detail->addWidget(label("H3 最小半轴", 10, "#71839a"), 2, 0);
     detail->addWidget(radius_, 2, 1);
     metrics->addLayout(detail);
     layout->addWidget(card);
 
     layout->addWidget(label("显示图层", 11, "#71839a", true));
     addLayer(layout, "H3 走廊", "Corridor surface", "#f03d40");
+    addLayer(layout, "W 光滑并集", "Smooth union corridor", "#1aa87a");
     addLayer(layout, "FIRI 凸多面体", "FIRI corridor", "#147acc");
-    addLayer(layout, "稀疏截面", "Cross sections", "#b31f33");
-    addLayer(layout, "走廊中心线", "Centerline", "#8b192a");
+    addLayer(layout, "H3 稀疏截面", "Cross sections", "#b31f33");
+    addLayer(layout, "H3 中心线", "Centerline", "#8b192a");
+    addLayer(layout, "W 引导线", "Smooth union guide", "#0c6b4b");
     addLayer(layout, "搜索路径", "Seed path", "#d69535");
     addLayer(layout, "障碍物表面", "Environment", "#9eafc0");
     auto* opacity_row = new QHBoxLayout;
@@ -135,13 +144,8 @@ class CorridorPanel final : public rviz_common::Panel {
     });
     status_ = node->create_subscription<std_msgs::msg::String>(
         "/direct_demo/status", qos, [this](std_msgs::msg::String::ConstSharedPtr m) {
-          const QString text = QString::fromStdString(m->data);
-          QMetaObject::invokeMethod(this, [this, text] { showStatus(text); }, Qt::QueuedConnection);
-        });
-    metrics_ = node->create_subscription<std_msgs::msg::String>(
-        "/direct_demo/metrics", qos, [this](std_msgs::msg::String::ConstSharedPtr m) {
-          const QByteArray data = QByteArray::fromStdString(m->data);
-          QMetaObject::invokeMethod(this, [this, data] { showMetrics(data); }, Qt::QueuedConnection);
+          const auto report = QJsonDocument::fromJson(QByteArray::fromStdString(m->data)).object();
+          QMetaObject::invokeMethod(this, [this, report] { showStatus(report); }, Qt::QueuedConnection);
         });
     // Optional visual QA export. Capture Ogre directly; desktop screenshots
     // of XWayland OpenGL windows may otherwise contain a black render area.
@@ -189,50 +193,61 @@ class CorridorPanel final : public rviz_common::Panel {
     layout->addWidget(container);
     connect(toggle, &QCheckBox::toggled, this, [this, display](bool enabled) {
       auto* group = getDisplayContext()->getRootDisplayGroup();
-      for (int i = 0; i < group->numDisplays(); ++i)
-        if (group->getDisplayAt(i)->getName() == display ||
-            (display=="Corridor surface"&&(group->getDisplayAt(i)->getName()=="Cross sections"||group->getDisplayAt(i)->getName()=="Centerline")))
-          group->getDisplayAt(i)->setEnabled(enabled);
-      if(display=="Corridor surface")for(const auto& layer:layers_)
-        if(layer.first=="Cross sections"||layer.first=="Centerline"){const QSignalBlocker block(layer.second);layer.second->setChecked(enabled);}
+      for (int index = 0; index < group->numDisplays(); ++index) {
+          auto* layer = group->getDisplayAt(index);
+          if (layer->getName() == display) {
+              layer->setEnabled(enabled);
+              break;
+          }
+      }
     });
   }
-  void showStatus(const QString& text) {
+  /** @brief 单次状态快照同时刷新三列，未开始或失败的算法不沿用上一条路径的计时。 */
+  void showStatus(const QJsonObject& report) {
+    const QString text = report["status"].toString();
+    const bool h3_ready = text == "PASS";
+    const bool w_ready = report["w_ready"].toBool();
+    const bool firi_ready = report["firi_ready"].toBool();
+    const int ready = h3_ready + w_ready + firi_ready;
     QString caption, color = "#287eac";
-    if (text.startsWith("WAITING_FOR_MAP")) caption = "正在加载地图…";
-    else if (text.startsWith("WAITING_FOR_START")) caption = "① 请选择起点";
-    else if (text.startsWith("WAITING_FOR_GOAL")) caption = "② 请选择终点";
-    else if (text.startsWith("SEARCHING")) caption = "正在搜索路径…";
-    else if (text.startsWith("GENERATING")) caption = "正在构造走廊…";
-    else if (text.startsWith("PASS")) { caption = "✓ 走廊已生成"; color = "#188765"; }
-    else if (text.startsWith("INVALID_POINT")) { caption = "请选择有足够净空的位置"; color = "#b66c27"; }
-    else { caption = "走廊未生成，请重新选点"; color = "#ba5347"; }
+    if (text == "WAITING_FOR_MAP") caption = "正在加载地图…";
+    else if (text == "WAITING_FOR_START") caption = "① 请选择起点";
+    else if (text == "WAITING_FOR_GOAL") caption = "② 请选择终点";
+    else if (text == "SEARCHING") caption = "正在搜索路径…";
+    else if (text == "GENERATING") caption = "正在构造三条走廊…";
+    else if (ready == 3) {
+        caption = "✓ 三条走廊已生成";
+        color = "#188765";
+    } else if (ready > 0) {
+        caption = QString("已生成 %1 / 3 条走廊").arg(ready);
+        color = "#b66c27";
+    } else if (text == "INVALID_POINT") {
+        caption = "请在有足够净空的位置另选一点";
+        color = "#b66c27";
+    } else {
+        caption = "走廊未生成，请重新选点";
+        color = "#ba5347";
+    }
     phase_->setText(caption);
     phase_->setStyleSheet("color:" + color + ";");
-    phase_->setToolTip(text);
-  }
-  void showMetrics(const QByteArray& data) {
-    if (data.isEmpty()) {
-      for (auto* value : {duration_, search_, length_, radius_, firi_duration_}) value->setText("—");
-      return;
-    }
-    const auto m = QJsonDocument::fromJson(data).object();
-    firi_duration_->setText(m["firi_ready"].toBool()?QString::number(m["firi_ms"].toDouble(),'f',1)+" ms":"未生成");
-    search_->setText(QString::number(m["search_ms"].toDouble(), 'f', 0) + " ms");
-    length_->setText(QString::number(m["seed_length"].toDouble(), 'f', 1) + " m");
-    if (m["status"].toString() == "PASS") {
-      duration_->setText(QString::number(m["corridor_ms"].toDouble(), 'f', 1) + " ms");
-      radius_->setText(QString::number(m["min_axis"].toDouble(), 'f', 2) + " m");
-    } else {
-      duration_->setText("—");
-      radius_->setText("—");
-    }
+    phase_->setToolTip(report.contains("w_status") ? QString("H3: %1\nW: %2\nFIRI: %3").arg(
+        text, report["w_status"].toString(), report["firi_status"].toString()) : text);
+    const auto value = [&report](const QString& key, bool available, int digits, const QString& unit = {}) {
+        return available && report[key].isDouble()
+                   ? QString::number(report[key].toDouble(), 'f', digits) + unit : QString("—");
+    };
+    duration_->setText(value("corridor_ms", h3_ready, 1));
+    w_duration_->setText(value("w_ms", w_ready, 1));
+    firi_duration_->setText(value("firi_ms", firi_ready, 1));
+    search_->setText(value("search_ms", true, 0, " ms"));
+    length_->setText(value("seed_length", true, 1, " m"));
+    radius_->setText(value("min_axis", h3_ready, 2, " m"));
   }
   std::vector<std::pair<QString,QCheckBox*>> layers_;
-  QLabel* firi_duration_;
+  QLabel *w_duration_, *firi_duration_;
   QLabel *phase_, *duration_, *search_, *length_, *radius_, *opacity_value_;
   QSlider* transparency_;
-  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr status_, metrics_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr status_;
   rclcpp::Publisher<std_msgs::msg::Empty>::SharedPtr reset_;
 };
 }  // namespace gcopter

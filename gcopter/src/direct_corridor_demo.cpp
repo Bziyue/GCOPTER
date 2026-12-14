@@ -24,6 +24,8 @@
 #include "gcopter/sfc_gen.hpp"
 #include "gcopter/voxel_map.hpp"
 #include <SweepCorridor.hpp>
+#include <SweepCorridor/SmoothUnion.hpp>
+#include "smooth_union_mesh.hpp"
 
 using namespace SweepCorridor;
 using namespace gcopter::direct;
@@ -55,6 +57,50 @@ void writePoints(const fs::path& path, const std::vector<Vec3>& p) {
   for (const auto& v : p) out << v.transpose() << '\n';
   if (!out) throw std::runtime_error("snapshot write failed");
 }
+
+/** @brief 对齐本次请求的几何约束和单次预算，保留 W 的独立探索参数。 */
+sc::SmoothUnionOptions smoothOptions(const sc::Options& options) {
+    sc::SmoothUnionOptions smooth;
+    smooth.robot_radius = options.robot_radius;
+    smooth.safety_margin = options.safety_margin;
+    smooth.certificate_margin = options.certificate_margin;
+    smooth.local_range = options.local_range;
+    smooth.local_progress = options.local_progress;
+    smooth.budget_ms = options.budget_ms;
+    return smooth;
+}
+
+/** @brief 将生成器异常转换为该算法独立的失败结果，保留本次耗时。 */
+template <typename Generate>
+auto generateSafely(Generate generate) {
+    const auto start = Clock::now();
+    try {
+        return generate();
+    } catch (const std::exception& error) {
+        decltype(generate()) failed;
+        failed.status = sc::Status::NumericalFailure;
+        failed.message = error.what();
+        failed.metrics.total_ms = milliseconds(start);
+        return failed;
+    }
+}
+
+/** @brief 逐段采样 W 自身的三次 Bézier 引导线，相邻段只保留一次公共端点。 */
+std::vector<Vec3> sampleGuide(const sc::SmoothUnionCorridor& corridor) {
+    std::vector<Vec3> guide;
+    for (const auto& curve : corridor.spine()) {
+        const double length = (curve[1] - curve[0]).norm() + (curve[2] - curve[1]).norm() +
+                              (curve[3] - curve[2]).norm();
+        const int steps = static_cast<int>(std::clamp(std::ceil(length / 0.1), 8.0, 128.0));
+        for (int index = guide.empty() ? 0 : 1; index <= steps; ++index) {
+            const double time = static_cast<double>(index) / steps;
+            const double rest = 1 - time;
+            guide.push_back(rest * rest * rest * curve[0] + 3 * rest * rest * time * curve[1] +
+                            3 * rest * time * time * curve[2] + time * time * time * curve[3]);
+        }
+    }
+    return guide;
+}
 }  // namespace
 
 class DirectDemo final : public rclcpp::Node {
@@ -70,6 +116,7 @@ class DirectDemo final : public rclcpp::Node {
     bounds_ = {Vec3(b[0], b[1], b[2]), Vec3(b[3], b[4], b[5])};
     options_.robot_radius = declare_parameter<double>("robot_radius", .2);
     options_.safety_margin = declare_parameter<double>("safety_margin", .05);
+    options_.certificate_margin = declare_parameter<double>("certificate_margin", .002);
     options_.min_radius = declare_parameter<double>("min_radius", .03);
     options_.max_radius = declare_parameter<double>("max_radius", 1.5);
     options_.control_spacing = declare_parameter<double>("control_spacing", .4);
@@ -115,6 +162,8 @@ class DirectDemo final : public rclcpp::Node {
     firi_pub_=create_publisher<Markers>("~/firi_corridor",qos);
     comparison_pub_=create_publisher<std_msgs::msg::String>("~/comparison",qos);
     corridor_pub_ = create_publisher<Markers>("~/corridor", qos);
+    smooth_pub_ = create_publisher<Markers>("~/smooth_union_corridor", qos);
+    guide_pub_ = create_publisher<nav_msgs::msg::Path>("~/smooth_union_guide", qos);
     sections_pub_ = create_publisher<Markers>("~/cross_sections", qos);
     map_surface_pub_ = create_publisher<Markers>("~/map_surface", qos);
     selection_pub_ = create_publisher<Markers>("~/selection", qos);
@@ -156,7 +205,7 @@ class DirectDemo final : public rclcpp::Node {
     status("WAITING_FOR_MAP");
     comparisonState("EMPTY");
     RCLCPP_INFO(get_logger(), "session_dir=%s", session_.c_str());
-    RCLCPP_INFO(get_logger(), "H3 solid_voxels; local_range=%.2f m", options_.local_range);
+    RCLCPP_INFO(get_logger(), "H3 / W / FIRI; local_range=%.2f m", options_.local_range);
   }
 
  private:
@@ -182,11 +231,13 @@ class DirectDemo final : public rclcpp::Node {
     m.pose.orientation.w = 1;
     return m;
   }
-  void status(const std::string& text) {
+  /** @brief 状态话题始终发布 JSON，完成时与本次请求的指标文件一致。 */
+  void status(const std::string& state, const std::string& report = {}) {
     std_msgs::msg::String out;
-    out.data = text;
+    out.data = report.empty() ? "{\"status\":\"" + state + "\",\"request\":" +
+                                    std::to_string(request_) + "}" : report;
     status_pub_->publish(out);
-    RCLCPP_INFO(get_logger(), "%s", text.c_str());
+    RCLCPP_INFO(get_logger(), "%s request=%d", state.c_str(), request_);
     Markers markers;
     Marker clear;
     clear.action = Marker::DELETEALL;
@@ -228,16 +279,19 @@ class DirectDemo final : public rclcpp::Node {
     comparisonState("EMPTY");
     Markers m;
     Marker clear;
+    clear.header.frame_id = frame_;
+    clear.header.stamp = now();
     clear.action = Marker::DELETEALL;
     m.markers.push_back(clear);
     corridor_pub_->publish(m);
+    smooth_pub_->publish(m);
     firi_pub_->publish(m);
     sections_pub_->publish(m);
     nav_msgs::msg::Path p;
-    p.header.frame_id = frame_;
-    p.header.stamp = now();
+    p.header = clear.header;
     seed_pub_->publish(p);
     reference_pub_->publish(p);
+    guide_pub_->publish(p);
     controls_pub_->publish(std_msgs::msg::Float64MultiArray());
     metrics_pub_->publish(std_msgs::msg::String());
   }
@@ -359,7 +413,8 @@ class DirectDemo final : public rclcpp::Node {
       clear.markers.resize(1);
       clear.markers.front().action = Marker::DELETEALL;
       map_surface_pub_->publish(clear);
-      status(std::string("INVALID_MAP: ") + e.what());
+      RCLCPP_WARN(get_logger(), "Invalid map: %s", e.what());
+      status("INVALID_MAP");
     }
   }
   void select(const std::string& frame, const Vec3& p, bool explicit_start) {
@@ -373,11 +428,11 @@ class DirectDemo final : public rclcpp::Node {
         *map_, bounds_,
         options_.robot_radius + options_.safety_margin + reference_clearance_);
     if (frame != frame_ || search.query(p)) {
-      status("INVALID_POINT: choose free space with reference clearance");
+      status("INVALID_POINT");
       return;
     }
     if (endpoints_.size() == 1 && (p - endpoints_.front()).norm() < 1e-5) {
-      status("INVALID_POINT: start equals goal");
+      status("INVALID_POINT");
       return;
     }
     endpoints_.push_back(p);
@@ -406,7 +461,7 @@ class DirectDemo final : public rclcpp::Node {
     const auto id = ++request_;
     const fs::path dir = session_ / ("request_" + std::to_string(id));
     fs::create_directories(dir);
-    status("SEARCHING request=" + std::to_string(id));
+    status("SEARCHING");
     std::vector<Vec3> seed;
     const double cost = sfc_gen::planPath(
         endpoints_[0], endpoints_[1], bounds_.lower, bounds_.upper, &search,
@@ -415,34 +470,56 @@ class DirectDemo final : public rclcpp::Node {
         search_range_);
     const double search_ms = milliseconds(begin);
     std::string outcome = "SEARCH_FAILED";
-    sc::Result result;
-    bool valid_seed=false;
+    bool valid_seed = std::isfinite(cost) && seed.size() >= 2 &&
+                      (seed.front() - endpoints_[0]).norm() < 1e-7 &&
+                      (seed.back() - endpoints_[1]).norm() < 1e-7;
+    for (std::size_t index = 1; valid_seed && index < seed.size(); ++index) {
+        if (!search.segmentFree(seed[index - 1], seed[index])) {
+            outcome = "SEARCH_EDGE_COLLISION";
+            valid_seed = false;
+        }
+    }
     sc::Options request_options = options_;
-    if (std::isfinite(cost) && seed.size() >= 2 &&
-        (seed.front() - endpoints_[0]).norm() < 1e-7 &&
-        (seed.back() - endpoints_[1]).norm() < 1e-7) {
-      bool edges_ok = true;
-      for (std::size_t k = 1; k < seed.size(); ++k)
-        edges_ok &= search.segmentFree(seed[k - 1], seed[k]);
-      if (edges_ok) {
-        status("GENERATING request=" + std::to_string(id));
+    sc::Result result;
+    sc::SmoothUnionResult smooth;
+    std::string w_status = "NOT_RUN";
+    demo_comparison::FiriCorridor firi;
+    std::string firi_status = "NOT_RUN";
+    if (valid_seed) {
+        status("GENERATING");
+        seed_pub_->publish(pathMessage(seed));
         if (configureLocalLimits(seed, bounds_, request_options)) {
-            valid_seed = true;
-            result = sc::Generator(request_options).generate(seed, *map_, bounds_);
+            result = generateSafely([&] {
+                return sc::Generator(request_options).generate(seed, *map_, bounds_);
+            });
         } else {
             result.status = sc::Status::InvalidInput;
             result.message = "invalid automatic corridor limits";
         }
         outcome = result ? "PASS" : sc::statusName(result.status);
-      } else
-        outcome = "SEARCH_EDGE_COLLISION";
-    }
-    demo_comparison::FiriCorridor firi;
-    if (valid_seed) {
+        if (!result) {
+            RCLCPP_WARN(get_logger(), "H3: %s", result.message.c_str());
+        }
+
+        smooth = generateSafely([&] {
+            return sc::SmoothUnionGenerator(smoothOptions(request_options)).generate(seed, *map_, bounds_);
+        });
+        w_status = sc::statusName(smooth.status);
+        if (!smooth) {
+            RCLCPP_WARN(get_logger(), "W: %s", smooth.message.c_str());
+        }
+
+        const auto firi_start = Clock::now();
         try {
             firi = demo_comparison::buildFiri(seed, *map_, bounds_, request_options);
-            publishFiri(firi);
+            if (firi.milliseconds > request_options.budget_ms) {
+                firi_status = "TIMEOUT";
+            } else {
+                firi_status = firi.triangles.empty() ? "EMPTY" : "SUCCESS";
+            }
         } catch (const std::exception& error) {
+            firi.milliseconds = milliseconds(firi_start);
+            firi_status = "FAILED";
             RCLCPP_WARN(get_logger(), "FIRI: %s", error.what());
         }
     }
@@ -462,6 +539,38 @@ class DirectDemo final : public rclcpp::Node {
     }
     double min_axis = 0, median_minor = 0, median_major = 0;
     const auto rendering_start = Clock::now();
+    const bool firi_ready = firi_status == "SUCCESS";
+    if (firi_ready) {
+        publishFiri(firi);
+    }
+    std::size_t w_triangles = 0;
+    double w_mesh_ms = 0;
+    if (smooth) {
+        const auto mesh_start = Clock::now();
+        try {
+            auto mesh = smooth_mesh::extract(smooth.corridor);
+            w_mesh_ms = milliseconds(mesh_start);
+            if (mesh.points.empty()) {
+                throw std::runtime_error("empty zero isosurface");
+            }
+            const auto guide = sampleGuide(smooth.corridor);
+            writePoints(dir / "w_guide.xyz", guide);
+            auto path = pathMessage(guide);
+            mesh.header = path.header;
+            Markers surface;
+            surface.markers.push_back(std::move(mesh));
+            smooth_pub_->publish(surface);
+            guide_pub_->publish(path);
+            w_triangles = surface.markers.front().points.size() / 3;
+        } catch (const std::exception& error) {
+            if (w_mesh_ms == 0) {
+                w_mesh_ms = milliseconds(mesh_start);
+            }
+            w_status = "RENDER_FAILED";
+            RCLCPP_WARN(get_logger(), "W surface/guide: %s", error.what());
+        }
+    }
+    const bool w_ready = w_triangles > 0;
     if (result) {
       writeNative(result.corridor,dir/"cubic_controls.csv");
       const auto& c = result.corridor;
@@ -530,7 +639,6 @@ class DirectDemo final : public rclcpp::Node {
       Markers sections;
       sections.markers.push_back(std::move(wire));
       sections_pub_->publish(sections);
-      seed_pub_->publish(pathMessage(seed));
       reference_pub_->publish(pathMessage(reference));
       std_msgs::msg::Float64MultiArray controls;
       controls.layout.dim.resize(2);
@@ -583,6 +691,7 @@ class DirectDemo final : public rclcpp::Node {
            << ",\"resolution\":" << resolution_
            << ",\"robot_radius\":" << options_.robot_radius
            << ",\"safety_margin\":" << options_.safety_margin
+           << ",\"certificate_margin\":" << options_.certificate_margin
            << ",\"reference_clearance\":" << reference_clearance_
            << ",\"control_spacing\":" << options_.control_spacing
            << ",\"min_radius\":" << options_.min_radius
@@ -607,7 +716,18 @@ class DirectDemo final : public rclcpp::Node {
            << ",\"obstacles\":" << map_->obstacles().size()
            << ",\"map_build_ms\":" << map_ms_ << ",\"search_ms\":" << search_ms
            << ",\"corridor_ms\":" << result.metrics.total_ms
-           << ",\"firi_ms\":" << firi.milliseconds << ",\"firi_ready\":" << (!firi.polys.empty()?"true":"false")
+           << ",\"w_ready\":" << (w_ready ? "true" : "false")
+           << ",\"w_ms\":" << smooth.metrics.total_ms
+           << ",\"w_status\":\"" << w_status << "\""
+           << ",\"w_cells\":" << smooth.corridor.cellCount()
+           << ",\"w_primary_cells\":" << smooth.metrics.main_cells
+           << ",\"w_faces\":" << smooth.metrics.total_faces
+           << ",\"w_blend_width\":" << smooth.metrics.blend_width
+           << ",\"w_triangles\":" << w_triangles
+           << ",\"w_mesh_ms\":" << w_mesh_ms
+           << ",\"firi_ms\":" << firi.milliseconds
+           << ",\"firi_ready\":" << (firi_ready ? "true" : "false")
+           << ",\"firi_status\":\"" << firi_status << "\""
            << ",\"render_export_ms\":" << render_ms
            << ",\"total_ms\":" << total_ms << ",\"seed_points\":" << seed.size()
            << ",\"seed_length\":" << length << ",\"turns_over_30deg\":" << turns
@@ -621,21 +741,15 @@ class DirectDemo final : public rclcpp::Node {
            << ",\"median_minor\":" << median_minor
            << ",\"median_major\":" << median_major;
     metric << '}';
-    std::ofstream file(dir / "metrics.json");
-    file << metric.str() << '\n';
     std_msgs::msg::String metrics;
     metrics.data = metric.str();
+    std::ofstream(dir / "metrics.json") << metrics.data << '\n';
     metrics_pub_->publish(metrics);
-    std::ostringstream label;
-    label << outcome << " [h3] request=" << id << "\nSearch " << std::fixed
-          << std::setprecision(1) << search_ms << " ms; corridor "
-          << result.metrics.total_ms << " ms; total " << total_ms << " ms";
-    if (result)
-      label << "\nMin semiaxis " << std::setprecision(3) << min_axis << " m";
-    else
-      label << "\n" << result.message;
-    status(label.str());
-    comparisonState(result && !firi.polys.empty() ? "READY" : "UNAVAILABLE");
+    status(outcome, metrics.data);
+    RCLCPP_INFO(get_logger(), "H3 %.2f ms, W %.2f ms (%zu triangles, mesh %.2f ms), FIRI %.2f ms",
+                result.metrics.total_ms, smooth.metrics.total_ms, w_triangles, w_mesh_ms, firi.milliseconds);
+    const int ready = static_cast<bool>(result) + w_ready + firi_ready;
+    comparisonState(ready == 3 ? "READY" : ready ? "PARTIAL" : "UNAVAILABLE");
   }
   void comparisonState(const char* state) {
     std_msgs::msg::String msg;
@@ -655,7 +769,8 @@ class DirectDemo final : public rclcpp::Node {
     for(const auto& p:firi.edges)edges.points.push_back(point(p));
     markers.markers.push_back(std::move(edges));firi_pub_->publish(markers);
   }
-  rclcpp::Publisher<Markers>::SharedPtr firi_pub_;
+  rclcpp::Publisher<Markers>::SharedPtr smooth_pub_, firi_pub_;
+  rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr guide_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr comparison_pub_;
   std::string frame_, height_mode_;
   double resolution_, height_, reference_clearance_, search_timeout_,

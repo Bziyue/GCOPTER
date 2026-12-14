@@ -8,7 +8,7 @@ FiriCorridor buildFiri(const std::vector<Vec3>& seed,const SweepCorridor::Obstac
   for(const auto& s:map.obstacles())points.push_back(s.center);
   auto raw=generateFiri(seed,points,bounds,map.obstacles().front().radius,
                        options.robot_radius+options.safety_margin,options.local_range,
-                       options.local_progress,options.certificate_margin);
+                       options.local_progress,options.certificate_margin,options.budget_ms);
   FiriCorridor result;result.polys=std::move(raw.polys);result.milliseconds=raw.total_ms;
   for(const auto& h:result.polys) {
     Eigen::Matrix3Xd vertices;

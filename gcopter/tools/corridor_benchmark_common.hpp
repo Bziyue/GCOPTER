@@ -37,7 +37,8 @@ inline std::vector<Vec3> read(const char* path) {
 // repository's convexCover. Only fix empty-cloud indexing and check return
 // values; firi::firi itself and its four iterations are unchanged.
 Polys cover(const std::vector<Vec3>& path, const std::vector<Vec3>& points,
-            const Bounds& bounds, double progress, double range) {
+            const Bounds& bounds, double progress, double range,
+            Clock::time_point start, double budget_ms) {
   Polys result;
   Eigen::Matrix<double, 6, 4> bd = Eigen::Matrix<double, 6, 4>::Zero();
   for (int j = 0; j < 3; ++j) {
@@ -48,6 +49,9 @@ Polys cover(const std::vector<Vec3>& path, const std::vector<Vec3>& points,
   std::vector<Vec3> selected;
   selected.reserve(points.size());
   for (std::size_t i = 1; i < path.size();) {
+    if (budget_ms > 0 && ms(start) > budget_ms) {
+      return {};
+    }
     a = b;
     if ((a - path[i]).norm() > progress)
       b = a + (path[i] - a).normalized() * progress;
@@ -113,11 +117,15 @@ inline std::vector<ExpansionBox> expansionBoxes(const std::vector<Vec3>& seed,
   }
   return boxes;
 }
-/** 用占据体素的外接球侵蚀 FIRI 平面，世界边界只扣除机器人净空。 */
+/**
+ * @brief 用占据体素的外接球侵蚀 FIRI 平面，世界边界只扣除机器人净空。
+ * @param budget_ms 演示请求的生成预算，超时丢弃全部多面体；离线测量默认不设限。
+ */
 FiriResult generateFiri(const std::vector<Vec3>& seed,
                         const std::vector<Vec3>& points, Bounds bounds,
                         double obstacle_radius, double pad,
-                        double range, double progress=7., double certificate_margin=.002) {
+                        double range, double progress=7., double certificate_margin=.002,
+                        double budget_ms = 0) {
   const auto start = Clock::now();
   FiriResult out;
   const double erosion = obstacle_radius + pad + certificate_margin;
@@ -125,8 +133,13 @@ FiriResult generateFiri(const std::vector<Vec3>& seed,
   // range remains 3 m; adjust world bounds to end at the same robot clearance.
   bounds.lower.array() -= obstacle_radius;
   bounds.upper.array() += obstacle_radius;
-  out.polys = cover(seed, points, bounds, progress, range + erosion);
+  out.polys = cover(seed, points, bounds, progress, range + erosion, start, budget_ms);
   out.cover_ms = ms(start);
+  if (out.polys.empty() || (budget_ms > 0 && out.cover_ms > budget_ms)) {
+    out.polys.clear();
+    out.total_ms = out.cover_ms;
+    return out;
+  }
   auto timer = Clock::now();
   for (auto& h : out.polys)
     for (int j = 0; j < h.rows(); ++j) {
@@ -139,6 +152,9 @@ FiriResult generateFiri(const std::vector<Vec3>& seed,
   sfc_gen::shortCut(out.polys);
   out.shortcut_ms = ms(timer);
   out.total_ms = ms(start);
+  if (budget_ms > 0 && out.total_ms > budget_ms) {
+    out.polys.clear();
+  }
   return out;
 }
 inline void list(std::ostream& out, const std::vector<double>& values) {

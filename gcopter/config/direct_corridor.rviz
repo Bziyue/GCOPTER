@@ -104,6 +104,32 @@ Visualization Manager:
       Reliability Policy: Reliable
       History Policy: Keep Last
   - Class: rviz_default_plugins/MarkerArray
+    Name: Smooth union corridor
+    Enabled: true
+    Value: true
+    Topic:
+      Value: /direct_demo/smooth_union_corridor
+      Depth: 1
+      Durability Policy: Transient Local
+      Reliability Policy: Reliable
+      History Policy: Keep Last
+  - Class: rviz_default_plugins/Path
+    Name: Smooth union guide
+    Enabled: true
+    Value: true
+    Color: 12; 107; 75
+    Alpha: 1.0
+    Line Style: Billboards
+    Line Width: 0.07
+    Buffer Length: 1
+    Pose Style: None
+    Topic:
+      Value: /direct_demo/smooth_union_guide
+      Depth: 1
+      Durability Policy: Transient Local
+      Reliability Policy: Reliable
+      History Policy: Keep Last
+  - Class: rviz_default_plugins/MarkerArray
     Name: FIRI corridor
     Enabled: true
     Value: true
