@@ -341,12 +341,94 @@ void failures(const sc::Bounds& world) {
 }
 
 /**
+ * @brief 验证大球剪枝和几乎完全抵消的斜面投影，独立审计不应接受旧的分离面。
+ * @param world 原点附近的世界框（米）。
+ * @return 无返回值；漏掉碰撞球或错误认证时断言失败。
+ */
+void largeSpheres(const sc::Bounds& world) {
+    SmoothUnionOptions options;
+    options.explore_rays = 0;
+    constexpr double radius = 0x1p54;
+    const sc::ObstacleIndex sphere({{{0, radius + 4, 0}, radius}});
+    const Path seed{{-1, 1.5, 0}, {1, 1.5, 0}};
+    const auto result = SmoothUnionGenerator(options).generate(seed, sphere, world);
+    assert(result && result.corridor.totalFaces() == 7);
+    assert(!result.corridor.contains({0, 4.25, 0}));
+    assert(sc::auditSmoothUnion(result.corridor, sphere, world, options));
+
+    constexpr double scale = 0x1p63;
+    const sc::Sphere point{{20.0 / 32, 21.0 / 32, 0}, 0};
+    const sc::ObstacleIndex near({point});
+    const sc::ObstacleIndex both({point, {{20 * scale, 21 * scale, 0}, 29 * scale}});
+    const sc::Bounds large{Vec3::Constant(-100000), Vec3::Constant(100000)};
+    const Path vertical{{-20480, -21504, -1}, {-20480, -21504, 1}};
+    options.local_range = 30000;
+    const SmoothUnionGenerator generator(options);
+    const auto partial = generator.generate(vertical, near, large);
+    const Vec3 collision{0.125, 0.125, 0};
+    assert(partial && partial.corridor.contains(collision));
+    assert(sc::auditSmoothUnion(partial.corridor, near, large, options));
+    assert(!sc::auditSmoothUnion(partial.corridor, both, large, options));
+    const auto complete = generator.generate(vertical, both, large);
+    assert(complete && !complete.corridor.contains(collision));
+    assert(sc::auditSmoothUnion(complete.corridor, both, large, options));
+}
+
+/**
+ * @brief 验证平移后的点、体素分离面和大坐标上下界均保留要求的净空。
+ * @return 无返回值；构造或独立审计失败时断言失败。
+ */
+void translatedGeometry() {
+    SmoothUnionOptions options;
+    options.explore_rays = 0;
+    const SmoothUnionGenerator generator(options);
+    const sc::Bounds world{{-10, 99990, -10}, {10, 100010, 10}};
+    const Path seed{{-1, 99999, 0}, {1, 99999, 0}};
+    const Path centers{{0, 100000, 0}};
+    const auto points = sc::ObstacleIndex::fromPoints(centers);
+    const auto voxels = sc::ObstacleIndex::fromOccupiedVoxels(centers, 0.25);
+    for (const auto* map : {&points, &voxels}) {
+        const auto result = generator.generate(seed, *map, world);
+        assert(result && sc::auditSmoothUnion(result.corridor, *map, world, options));
+    }
+
+    constexpr double boundary = 0x1p32 + 8;
+    const sc::Bounds large{{-10, -boundary, -10}, {10, boundary, 10}};
+    const sc::ObstacleIndex empty({});
+    for (double height : {boundary - 1, 1 - boundary}) {
+        const auto result = generator.generate({{-1, height, 0}, {1, height, 0}}, empty, large);
+        assert(result && sc::auditSmoothUnion(result.corridor, empty, large, options));
+    }
+
+    options.robot_radius = 0x1p54;
+    options.safety_margin = 1;
+    const Vec3 limit = Vec3::Constant(options.robot_radius + 4);
+    const sc::Bounds tight{-limit, limit};
+    const auto result = SmoothUnionGenerator(options).generate({{-1, 0, 0}, {1, 0, 0}}, empty, tight);
+    assert(result && sc::auditSmoothUnion(result.corridor, empty, tight, options));
+}
+
+/**
  * @brief 覆盖直段拆分、竖直反平行折返和超过原型固定数组的活动集。
  * @param world 有效世界框（米）。
  * @return 无返回值；退化切向、容量或非有限求值问题触发断言。
  */
 void edgeCases(const sc::Bounds& world) {
     const sc::ObstacleIndex empty({});
+    SmoothUnionOptions exact;
+    exact.explore_rays = 0;
+    exact.local_progress = 0.1;
+    exact.max_cells = 10;
+    const auto split = SmoothUnionGenerator(exact).generate({Vec3::Zero(), Vec3::UnitX()}, empty, world);
+    assert(split && split.corridor.primaryCellCount() == 10);
+    Vec3 previous = Vec3::Zero();
+    for (const auto& cell : split.corridor.cells()) {
+        assert(cell.first == previous);
+        assert(std::abs((cell.last - cell.first).norm() - exact.local_progress) < 1e-15);
+        previous = cell.last;
+    }
+    assert(previous == Vec3::UnitX());
+    assert(sc::auditSmoothUnion(split.corridor, empty, world, exact));
     const auto straight = SmoothUnionGenerator().generate({{-8, 0, 0}, {8, 0, 0}}, empty, world);
     assert(straight && straight.corridor.primaryCellCount() == 3);
     const Vec3 invalid = Vec3::Constant(std::numeric_limits<double>::quiet_NaN());
@@ -393,6 +475,8 @@ int main() {
     const sc::Bounds world{Vec3::Constant(-10), Vec3::Constant(10)};
     failures(world);
     maps(world);
+    largeSpheres(world);
+    translatedGeometry();
     edgeCases(world);
     const double error = derivativesAndRepair(world);
     assert(error < 1e-7);

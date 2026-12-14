@@ -41,7 +41,9 @@ inline std::vector<Vec3> preflight(const Scene& scene, const std::vector<Vec3>& 
         if (!std::isfinite((path[index] - path[index - 1]).squaredNorm())) {
             throw Failure{Status::InvalidInput, "seed length overflow"};
         }
-        if (!scene.map.segmentFree(path[index - 1], path[index], padding)) {
+        const bool free = scene.map.segmentFree(path[index - 1], path[index], padding);
+        scene.deadline.check();
+        if (!free) {
             throw Failure{Status::SeedCollision, "seed intersects an inflated obstacle"};
         }
     }
@@ -58,45 +60,48 @@ inline std::vector<Vec3> preflight(const Scene& scene, const std::vector<Vec3>& 
 inline std::vector<SmoothUnionCell> primaryCells(const Scene& scene, const std::vector<Vec3>& path,
                                                   const Bounds& bounds) {
     const Vec3 range = Vec3::Constant(scene.options.local_range);
-    const Vec3 pad = Vec3::Constant(scene.padding);
+    Bounds inset;
+    for (int axis = 0; axis < bounds.lower.size(); ++axis) {
+        inset.lower[axis] = std::nextafter(static_cast<double>(bounds.lower[axis] + scene.padding), infinity);
+        inset.upper[axis] = std::nextafter(static_cast<double>(bounds.upper[axis] - scene.padding), -infinity);
+    }
     const double progress = scene.options.local_progress;
     std::vector<SmoothUnionCell> cells;
     std::vector<Candidate> active;
-    Vec3 first = path.front();
-    for (std::size_t index = 1; index < path.size();) {
+    for (std::size_t index = 1; index < path.size(); ++index) {
         scene.deadline.check();
-        const Vec3 edge = path[index] - first;
-        const double length = edge.norm();
-        if (cells.size() == scene.options.max_cells ||
-            length / progress > static_cast<double>(scene.options.max_cells - cells.size())) {
+        const Vec3& start = path[index - 1];
+        const Vec3 edge = path[index] - start;
+        const double count = std::max(1.0, std::ceil(edge.norm() / progress));
+        if (count > static_cast<double>(scene.options.max_cells - cells.size())) {
             throw Failure{Status::Capacity, "primary cell capacity exceeded"};
         }
 
-        // 保留原折点；长边从当前端点沿原方向推进，禁止浮点停滞。
-
-        SmoothUnionCell cell;
-        cell.is_primary = true;
-        cell.first = first;
-        cell.last = path[index];
-        if (length > progress) {
-            cell.last = first + progress * (edge / length);
+        const auto segments = static_cast<std::size_t>(count);
+        Vec3 first = start;
+        for (std::size_t part = 1; part <= segments; ++part) {
+            scene.deadline.check();
+            SmoothUnionCell cell;
+            cell.is_primary = true;
+            cell.first = first;
+            cell.last = path[index];
+            if (part < segments) {
+                cell.last = start + (part / count) * edge;
+            }
+            if ((cell.last - first).squaredNorm() == 0) {
+                throw Failure{Status::NumericalFailure, "progress below coordinate precision"};
+            }
+            const Vec3 lower = first.cwiseMin(cell.last);
+            const Vec3 upper = first.cwiseMax(cell.last);
+            cell.lower = (lower - range).cwiseMax(inset.lower);
+            cell.upper = (upper + range).cwiseMin(inset.upper);
+            if ((cell.lower.array() >= lower.array()).any() || (cell.upper.array() <= upper.array()).any()) {
+                throw Failure{Status::InsufficientClearance, "seed outside inset world"};
+            }
+            inflate(scene, candidates(scene, cell), cell, active);
+            first = cell.last;
+            cells.push_back(std::move(cell));
         }
-        if (cell.last == path[index]) {
-            ++index;
-        }
-        if ((cell.last - first).squaredNorm() == 0) {
-            throw Failure{Status::NumericalFailure, "progress below coordinate precision"};
-        }
-        const Vec3 lower = first.cwiseMin(cell.last);
-        const Vec3 upper = first.cwiseMax(cell.last);
-        cell.lower = (lower - range).cwiseMax(bounds.lower + pad);
-        cell.upper = (upper + range).cwiseMin(bounds.upper - pad);
-        if ((cell.lower.array() >= lower.array()).any() || (cell.upper.array() <= upper.array()).any()) {
-            throw Failure{Status::InsufficientClearance, "seed outside inset world"};
-        }
-        inflate(scene, candidates(scene, cell), cell, active);
-        first = cell.last;
-        cells.push_back(std::move(cell));
     }
     return cells;
 }
@@ -306,8 +311,8 @@ public:
                 throw construction::Failure{Status::InvalidInput, "invalid smooth union options"};
             }
             constexpr double rounding_guard = 1e-7;
-            const double padding = options_.robot_radius + options_.safety_margin +
-                                   options_.certificate_margin + rounding_guard;
+            const long double padding = static_cast<long double>(options_.robot_radius) + options_.safety_margin +
+                                        options_.certificate_margin + rounding_guard;
             const construction::Scene scene{map, options_, deadline, padding};
             const auto path = construction::preflight(scene, seed, bounds);
 

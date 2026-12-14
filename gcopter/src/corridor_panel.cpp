@@ -38,11 +38,16 @@ class CorridorPanel final : public rviz_common::Panel {
         "#CorridorPanel QPushButton { color:#126eaa; background:#e9f3fb; border:1px solid #bcd9ed;"
         "border-radius:7px; padding:10px; font-weight:600; }"
         "#CorridorPanel QPushButton:hover { background:#d8ecfa; }");
-    auto* outer = new QVBoxLayout(this);outer->setContentsMargins(0,0,0,0);
-    auto* scroll = new QScrollArea;scroll->setWidgetResizable(true);scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);scroll->setFrameShape(QFrame::NoFrame);
-    auto* content = new QWidget;scroll->setWidget(content);outer->addWidget(scroll);
+    auto* outer = new QVBoxLayout(this);
+    outer->setContentsMargins(0, 0, 0, 0);
+    auto* scroll = new QScrollArea;
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    auto* content = new QWidget;
+    scroll->setWidget(content);
+    outer->addWidget(scroll);
     auto* layout = new QVBoxLayout(content);
-    layout->setContentsMargins(18, 20, 18, 18);
+    layout->setContentsMargins(14, 20, 14, 18);
     layout->setSpacing(8);
     layout->addWidget(label("GCOPTER  /  三走廊对照", 10, "#71839a"));
     layout->addWidget(label("H3 · W · FIRI", 20, "#172b43", true));
@@ -54,21 +59,21 @@ class CorridorPanel final : public rviz_common::Panel {
     auto* card = new QFrame;
     card->setObjectName("card");
     auto* metrics = new QVBoxLayout(card);
-    metrics->setContentsMargins(12, 12, 12, 12);
+    metrics->setContentsMargins(10, 12, 10, 12);
     metrics->setSpacing(10);
     metrics->addWidget(label("生成耗时（ms）", 10, "#71839a"));
     auto* times = new QGridLayout;
-    times->setHorizontalSpacing(4);
+    times->setHorizontalSpacing(2);
     const auto addTime = [times](int column, const QString& title, const char* color) {
-        auto* value = label("—", 15, color, true);
+        auto* value = label("—", 13, color, true);
         times->setColumnStretch(column, 1);
         times->addWidget(label(title, 10, color), 0, column, Qt::AlignCenter);
         times->addWidget(value, 1, column, Qt::AlignCenter);
         return value;
     };
-    duration_ = addTime(0, "H3 走廊", "#b31f33");
-    w_duration_ = addTime(1, "W 光滑并集", "#118a63");
-    firi_duration_ = addTime(2, "FIRI 走廊", "#126eaa");
+    duration_ = addTime(0, "H3", "#b31f33");
+    w_duration_ = addTime(1, "W 并集", "#118a63");
+    firi_duration_ = addTime(2, "FIRI", "#126eaa");
     metrics->addLayout(times);
     auto* detail = new QGridLayout;
     detail->setHorizontalSpacing(18);
@@ -112,10 +117,13 @@ class CorridorPanel final : public rviz_common::Panel {
     auto* instructions = label("使用顶部 2D Goal Pose\n① 点选起点  ② 点选终点\n再次点选可开始一条新路径", 10, "#71839a");
     instructions->setWordWrap(true);
     layout->addWidget(instructions);
-    auto* reset = new QPushButton("重新选点");
-    layout->addWidget(reset);
-    connect(reset, &QPushButton::clicked, this, [this] {
-      reset_->publish(std_msgs::msg::Empty());
+    reset_button_ = new QPushButton("重新选点");
+    reset_button_->setEnabled(false);
+    layout->addWidget(reset_button_);
+    connect(reset_button_, &QPushButton::clicked, this, [this] {
+        if (reset_ && displayGroup()) {
+            reset_->publish(std_msgs::msg::Empty());
+        }
     });
     layout->addStretch();
   }
@@ -134,13 +142,30 @@ class CorridorPanel final : public rviz_common::Panel {
   }
 
   void onInitialize() override {
-    auto node = getDisplayContext()->getRosNodeAbstraction().lock()->get_raw_node();
+    reset_button_->setEnabled(false);
+    auto* context = getDisplayContext();
+    if (!context) {
+        return;
+    }
+    const auto abstraction = context->getRosNodeAbstraction().lock();
+    if (!abstraction) {
+        return;
+    }
+    const auto node = abstraction->get_raw_node();
+    if (!node) {
+        return;
+    }
     const auto qos = rclcpp::QoS(1).reliable().transient_local();
     reset_ = node->create_publisher<std_msgs::msg::Empty>("/direct_demo/reset", 1);
     QTimer::singleShot(0, this, [this] {
-      applyOpacity();auto* group=getDisplayContext()->getRootDisplayGroup();
-      for(const auto& layer:layers_)for(int i=0;i<group->numDisplays();++i)
-        if(group->getDisplayAt(i)->getName()==layer.first){const QSignalBlocker block(layer.second);layer.second->setChecked(group->getDisplayAt(i)->isEnabled());}
+        applyOpacity();
+        for (const auto& [name, toggle] : layers_) {
+            if (auto* layer = findLayer(name)) {
+                const QSignalBlocker block(toggle);
+                toggle->setChecked(layer->isEnabled());
+            }
+        }
+        reset_button_->setEnabled(reset_ && displayGroup());
     });
     status_ = node->create_subscription<std_msgs::msg::String>(
         "/direct_demo/status", qos, [this](std_msgs::msg::String::ConstSharedPtr m) {
@@ -150,24 +175,66 @@ class CorridorPanel final : public rviz_common::Panel {
     // Optional visual QA export. Capture Ogre directly; desktop screenshots
     // of XWayland OpenGL windows may otherwise contain a black render area.
     const QString preview = qEnvironmentVariable("GCOPTER_RVIZ_PREVIEW");
-    if (!preview.isEmpty()) QTimer::singleShot(3500, this, [this, preview] {
-      auto* panel = getDisplayContext()->getViewManager()->getRenderPanel();
-      panel->getRenderWindow()->captureScreenShot((preview + ".scene.png").toStdString());
-      QPixmap snapshot = window()->grab();
-      QPainter painter(&snapshot);
-      painter.drawPixmap(QRect(panel->mapTo(window(), QPoint()), panel->size()),
-                         QPixmap(preview + ".scene.png"));
-      painter.end();
-      snapshot.save(preview);
-    });
+    if (!preview.isEmpty()) {
+        QTimer::singleShot(3500, this, [this, preview] {
+            auto* context = getDisplayContext();
+            auto* manager = context ? context->getViewManager() : nullptr;
+            auto* panel = manager ? manager->getRenderPanel() : nullptr;
+            if (!panel || !panel->getRenderWindow()) {
+                return;
+            }
+            panel->getRenderWindow()->captureScreenShot((preview + ".scene.png").toStdString());
+            QPixmap snapshot = window()->grab();
+            QPainter painter(&snapshot);
+            painter.drawPixmap(QRect(panel->mapTo(window(), QPoint()), panel->size()),
+                               QPixmap(preview + ".scene.png"));
+            painter.end();
+            snapshot.save(preview);
+        });
+    }
   }
 
  private:
+  /**
+   * @brief 初始化前或 ROS 节点失效时不访问显示树。
+   * @return 可用的根显示组，不可用时返回空指针。
+   */
+  rviz_common::DisplayGroup* displayGroup() const {
+    if (!reset_) {
+        return nullptr;
+    }
+    auto* context = getDisplayContext();
+    if (!context || !context->getRosNodeAbstraction().lock()) {
+        return nullptr;
+    }
+    return context->getRootDisplayGroup();
+  }
+
+  /**
+   * @brief 在当前显示树中按名称查找图层，跳过尚未创建的显示对象。
+   * @param name RViz 图层名称。
+   * @return 匹配图层，不存在时返回空指针。
+   */
+  rviz_common::Display* findLayer(const QString& name) const {
+    auto* group = displayGroup();
+    if (!group) {
+        return nullptr;
+    }
+    for (int index = 0; index < group->numDisplays(); ++index) {
+        auto* layer = group->getDisplayAt(index);
+        if (layer && layer->getName() == name) {
+            return layer;
+        }
+    }
+    return nullptr;
+  }
+
   void applyOpacity() {
-    auto* group = getDisplayContext()->getRootDisplayGroup();
-    for (int i = 0; i < group->numDisplays(); ++i)
-      if (group->getDisplayAt(i)->getName() == "Environment")
-        group->getDisplayAt(i)->subProp("Opacity")->setValue(1. - transparency_->value() / 100.);
+    if (auto* layer = findLayer("Environment")) {
+        if (auto* opacity = layer->subProp("Opacity")) {
+            opacity->setValue(1. - transparency_->value() / 100.);
+        }
+    }
   }
   static QLabel* label(const QString& text, int size, const char* color, bool bold = false) {
     auto* widget = new QLabel(text);
@@ -192,14 +259,9 @@ class CorridorPanel final : public rviz_common::Panel {
     row->addWidget(toggle);
     layout->addWidget(container);
     connect(toggle, &QCheckBox::toggled, this, [this, display](bool enabled) {
-      auto* group = getDisplayContext()->getRootDisplayGroup();
-      for (int index = 0; index < group->numDisplays(); ++index) {
-          auto* layer = group->getDisplayAt(index);
-          if (layer->getName() == display) {
-              layer->setEnabled(enabled);
-              break;
-          }
-      }
+        if (auto* layer = findLayer(display)) {
+            layer->setEnabled(enabled);
+        }
     });
   }
   /** @brief 单次状态快照同时刷新三列，未开始或失败的算法不沿用上一条路径的计时。 */
@@ -247,6 +309,7 @@ class CorridorPanel final : public rviz_common::Panel {
   QLabel *w_duration_, *firi_duration_;
   QLabel *phase_, *duration_, *search_, *length_, *radius_, *opacity_value_;
   QSlider* transparency_;
+  QPushButton* reset_button_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr status_;
   rclcpp::Publisher<std_msgs::msg::Empty>::SharedPtr reset_;
 };

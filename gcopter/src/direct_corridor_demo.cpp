@@ -55,7 +55,23 @@ void writePoints(const fs::path& path, const std::vector<Vec3>& p) {
   std::ofstream out(path);
   out << std::setprecision(17);
   for (const auto& v : p) out << v.transpose() << '\n';
+  out.close();
   if (!out) throw std::runtime_error("snapshot write failed");
+}
+
+/**
+ * @brief 复核侵蚀后的首尾多面体是否仍包含种子端点。
+ * @param firi 已归一化半空间的 FIRI 走廊。
+ * @param seed 已通过搜索检查的非空折线（米）。
+ * @return 首尾端点到所有对应平面的有向距离均不超过容差时为真。
+ */
+bool coversEndpoints(const demo_comparison::FiriCorridor& firi, const std::vector<Vec3>& seed) {
+    const auto contains = [](const Eigen::MatrixX4d& poly, const Vec3& point) {
+        constexpr double tolerance = 1e-5;
+        return poly.rows() > 0 && ((poly.leftCols<3>() * point + poly.col(3)).array() <= tolerance).all();
+    };
+    return !firi.polys.empty() && contains(firi.polys.front(), seed.front()) &&
+           contains(firi.polys.back(), seed.back());
 }
 
 /** @brief 对齐本次请求的几何约束和单次预算，保留 W 的独立探索参数。 */
@@ -275,23 +291,51 @@ class DirectDemo final : public rclcpp::Node {
     }
     selection_pub_->publish(markers);
   }
+  /**
+   * @brief 独立执行一路发布或清理，捕获消息构造、传输和文件操作异常。
+   * @param channel 日志中的输出名称。
+   * @param action 本次输出操作。
+   * @return 操作完整执行时为真，失败不阻断其他通道。
+   */
+  template <typename Action>
+  bool publishSafely(const char* channel, Action action) {
+    try {
+        action();
+        return true;
+    } catch (const std::exception& error) {
+        RCLCPP_WARN(get_logger(), "%s: %s", channel, error.what());
+    } catch (...) {
+        RCLCPP_WARN(get_logger(), "%s: unknown exception", channel);
+    }
+    return false;
+  }
+
+  /**
+   * @brief 清除单个持久化 Marker 话题，不触碰其他走廊。
+   * @param publisher 需要撤销结果的发布器。
+   * @return 无返回值；清理异常仅记录日志。
+   */
+  void clearMarkers(const rclcpp::Publisher<Markers>::SharedPtr& publisher) {
+    publishSafely("clear markers", [&] {
+        Markers markers;
+        auto& clear = markers.markers.emplace_back();
+        clear.header.frame_id = frame_;
+        clear.header.stamp = now();
+        clear.action = Marker::DELETEALL;
+        publisher->publish(markers);
+    });
+  }
+
   void clearOutput() {
     comparisonState("EMPTY");
-    Markers m;
-    Marker clear;
-    clear.header.frame_id = frame_;
-    clear.header.stamp = now();
-    clear.action = Marker::DELETEALL;
-    m.markers.push_back(clear);
-    corridor_pub_->publish(m);
-    smooth_pub_->publish(m);
-    firi_pub_->publish(m);
-    sections_pub_->publish(m);
-    nav_msgs::msg::Path p;
-    p.header = clear.header;
-    seed_pub_->publish(p);
-    reference_pub_->publish(p);
-    guide_pub_->publish(p);
+    clearMarkers(corridor_pub_);
+    clearMarkers(smooth_pub_);
+    clearMarkers(firi_pub_);
+    clearMarkers(sections_pub_);
+    const auto empty = pathMessage({});
+    seed_pub_->publish(empty);
+    reference_pub_->publish(empty);
+    publishSafely("clear W guide", [&] { guide_pub_->publish(empty); });
     controls_pub_->publish(std_msgs::msg::Float64MultiArray());
     metrics_pub_->publish(std_msgs::msg::String());
   }
@@ -514,8 +558,10 @@ class DirectDemo final : public rclcpp::Node {
             firi = demo_comparison::buildFiri(seed, *map_, bounds_, request_options);
             if (firi.milliseconds > request_options.budget_ms) {
                 firi_status = "TIMEOUT";
+            } else if (firi.polys.empty() || firi.triangles.empty()) {
+                firi_status = "EMPTY";
             } else {
-                firi_status = firi.triangles.empty() ? "EMPTY" : "SUCCESS";
+                firi_status = coversEndpoints(firi, seed) ? "SUCCESS" : "ENDPOINT_OUTSIDE";
             }
         } catch (const std::exception& error) {
             firi.milliseconds = milliseconds(firi_start);
@@ -539,15 +585,19 @@ class DirectDemo final : public rclcpp::Node {
     }
     double min_axis = 0, median_minor = 0, median_major = 0;
     const auto rendering_start = Clock::now();
-    const bool firi_ready = firi_status == "SUCCESS";
-    if (firi_ready) {
-        publishFiri(firi);
+    bool firi_ready = false;
+    if (firi_status == "SUCCESS") {
+        firi_ready = publishSafely("FIRI surface", [&] { publishFiri(firi); });
+        if (!firi_ready) {
+            firi_status = "RENDER_FAILED";
+            clearMarkers(firi_pub_);
+        }
     }
     std::size_t w_triangles = 0;
     double w_mesh_ms = 0;
     if (smooth) {
         const auto mesh_start = Clock::now();
-        try {
+        const bool published = publishSafely("W surface/guide", [&] {
             auto mesh = smooth_mesh::extract(smooth.corridor);
             w_mesh_ms = milliseconds(mesh_start);
             if (mesh.points.empty()) {
@@ -562,12 +612,15 @@ class DirectDemo final : public rclcpp::Node {
             smooth_pub_->publish(surface);
             guide_pub_->publish(path);
             w_triangles = surface.markers.front().points.size() / 3;
-        } catch (const std::exception& error) {
+        });
+        if (!published) {
             if (w_mesh_ms == 0) {
                 w_mesh_ms = milliseconds(mesh_start);
             }
             w_status = "RENDER_FAILED";
-            RCLCPP_WARN(get_logger(), "W surface/guide: %s", error.what());
+            clearMarkers(smooth_pub_);
+            publishSafely("clear W guide", [&] { guide_pub_->publish(pathMessage({})); });
+            publishSafely("remove W guide", [&] { fs::remove(dir / "w_guide.xyz"); });
         }
     }
     const bool w_ready = w_triangles > 0;

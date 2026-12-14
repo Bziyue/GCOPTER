@@ -7,26 +7,25 @@
 #include <stdexcept>
 #include <vector>
 
-/** @brief 在有障碍物的三维折线路径上检查等值面残差、绕序和每条网格边的共享次数。 */
-int main() {
-    using namespace SweepCorridor;
-    namespace mesh = gcopter::direct::smooth_mesh;
-    const Bounds bounds{{-6, -5, -3}, {6, 5, 4}};
-    const std::vector<Vec3> seed{{-3, 0, 0}, {1, 0, 0.5}, {1, 2, 1.5}};
-    const auto map = ObstacleIndex::fromOccupiedVoxels({{0, 1, 0.5}, {2, 2, 1}, {-2, -1, 0}}, 0.25);
-    const auto result = SmoothUnionGenerator().generate(seed, map, bounds);
-    if (!result) {
-        throw std::runtime_error(result.message);
-    }
-    const auto& corridor = result.corridor;
-    const auto surface = mesh::extract(corridor);
+namespace {
+
+using namespace SweepCorridor;
+namespace mesh = gcopter::direct::smooth_mesh;
+
+/**
+ * @brief 同时复核场值残差、总体外向性以及每条共享边的两个相反方向。
+ * @param corridor 非空的 W 走廊。
+ * @param surface 该走廊导出的等值面。
+ * @return 无返回值；网格开裂、重复或绕序错误时抛出异常。
+ */
+void checkSurface(const SmoothUnionCorridor& corridor, const mesh::Marker& surface) {
     const auto& points = surface.points;
     if (surface.type != mesh::Marker::TRIANGLE_LIST || points.empty() || points.size() % 3 != 0) {
         throw std::runtime_error("expected a nonempty triangle list");
     }
 
     using Vertex = std::array<double, 3>;
-    std::map<std::pair<Vertex, Vertex>, int> edges;
+    std::map<std::pair<Vertex, Vertex>, std::array<int, 2>> edges;
     std::size_t outward = 0;
     double max_error = 0;
     for (std::size_t index = 0; index < points.size(); index += 3) {
@@ -42,7 +41,7 @@ int main() {
                 throw std::runtime_error("invalid zero-set vertex");
             }
             max_error = std::max(max_error, residual);
-            ++edges[std::minmax(first, second)];
+            ++edges[std::minmax(first, second)][first < second];
         }
         const Vec3 normal = (vertices[1] - vertices[0]).cross(vertices[2] - vertices[0]);
         const Vec3 center = (vertices[0] + vertices[1] + vertices[2]) / 3.0;
@@ -51,8 +50,8 @@ int main() {
         }
     }
     for (const auto& edge : edges) {
-        if (edge.second != 2) {
-            throw std::runtime_error("surface is not watertight");
+        if (edge.second[0] != 1 || edge.second[1] != 1) {
+            throw std::runtime_error("expected each directed edge exactly once");
         }
     }
     const auto triangles = points.size() / 3;
@@ -60,4 +59,132 @@ int main() {
         throw std::runtime_error("incorrect triangle winding");
     }
     std::cout << "triangles=" << triangles << " outward=" << outward << " max_error=" << max_error << '\n';
+}
+
+/**
+ * @brief 要求薄走廊每段中部均有三角形，不能仅以整张网格非空判定成功。
+ * @return 无返回值；任一主段缺失时抛出异常。
+ */
+void thinCorridor() {
+    SmoothUnionOptions options;
+    options.local_range = 0.1;
+    const Bounds bounds{Vec3::Constant(-5), Vec3::Constant(5)};
+    const std::vector<Vec3> seed{{0, 0, 0}, {1.3, 0, 0}, {1.3, 1.4, 1.4}};
+    const auto result = SmoothUnionGenerator(options).generate(seed, ObstacleIndex({}), bounds);
+    if (!result || result.corridor.primaryCellCount() != 2) {
+        throw std::runtime_error("expected two thin segments");
+    }
+    const auto surface = mesh::extract(result.corridor);
+    checkSurface(result.corridor, surface);
+    for (std::size_t index = 0; index < result.corridor.primaryCellCount(); ++index) {
+        const auto& cell = result.corridor.cells()[index];
+        const Vec3 midpoint = (cell.first + cell.last) / 2;
+        bool covered = false;
+        for (std::size_t face = 0; face < surface.points.size(); face += 3) {
+            Vec3 center = Vec3::Zero();
+            for (int corner = 0; corner < 3; ++corner) {
+                const auto& point = surface.points[face + corner];
+                center += Vec3(point.x, point.y, point.z) / 3;
+            }
+            if ((center - midpoint).norm() < 2 * options.local_range) {
+                covered = true;
+                break;
+            }
+        }
+        if (!covered) {
+            throw std::runtime_error("missing thin segment");
+        }
+    }
+}
+
+/**
+ * @brief 用重叠大框验证预检降采样，逐项压低限额并要求受控失败。
+ * @return 无返回值；未降采样、超限返回部分网格或未超时均抛出异常。
+ */
+void extractionLimits() {
+    SmoothUnionOptions options;
+    options.local_range = 41;
+    options.explore_rays = 0;
+    const Bounds bounds{Vec3::Constant(-40), Vec3::Constant(40)};
+    const std::vector<Vec3> seed{{-1, 0, 0}, {1, 0, 0}, {-1, 0, 0}};
+    const auto result = SmoothUnionGenerator(options).generate(seed, ObstacleIndex({}), bounds);
+    if (!result) {
+        throw std::runtime_error(result.message);
+    }
+    const auto& corridor = result.corridor;
+    mesh::Budget budget;
+    budget.max_samples = 32000;
+    budget.max_triangles = 40000;
+    const auto surface = mesh::extract(corridor, budget);
+    if (surface.points.empty() || surface.points.size() / 3 > budget.max_triangles) {
+        throw std::runtime_error("large box was not resampled within budget");
+    }
+    auto reduced = budget;
+    reduced.max_triangles = surface.points.size() / 6;
+    const auto coarse = mesh::extract(corridor, reduced);
+    if (coarse.points.empty() || coarse.points.size() / 3 > reduced.max_triangles) {
+        throw std::runtime_error("triangle budget did not trigger resampling");
+    }
+    const auto expectFailure = [&](const mesh::Budget& limited) {
+        try {
+            mesh::extract(corridor, limited);
+        } catch (const std::runtime_error&) {
+            return;
+        }
+        throw std::runtime_error("extraction unexpectedly succeeded beyond budget");
+    };
+    for (auto member : {&mesh::Budget::max_samples, &mesh::Budget::max_crossings, &mesh::Budget::max_triangles}) {
+        auto limited = budget;
+        limited.*member = 1;
+        expectFailure(limited);
+    }
+    budget.timeout_ms = 1e-12;
+    expectFailure(budget);
+}
+
+/**
+ * @brief 分别构造格点乘积超出整数范围和两倍中点索引溢出的局部框。
+ * @return 无返回值；初始网格通过预检或重复框没有去重时抛出异常。
+ */
+void gridOverflow() {
+    SmoothUnionOptions options;
+    options.explore_rays = 0;
+    const std::vector<Vec3> seed{{-1, 0, 0}, {1, 0, 0}, {-1, 0, 0}};
+    for (double range : {1e8, 1e12}) {
+        options.local_range = range;
+        const Bounds bounds{Vec3::Constant(-range), Vec3::Constant(range)};
+        const auto result = SmoothUnionGenerator(options).generate(seed, ObstacleIndex({}), bounds);
+        if (!result) {
+            throw std::runtime_error(result.message);
+        }
+        const auto& corridor = result.corridor;
+        const Vec3 origin = corridor.bounds().lower;
+        std::vector<mesh::GridBox> boxes;
+        const auto start = mesh::Clock::now();
+        if (mesh::planGrid(corridor, origin, 0.28, {}, start, boxes) != 0 ||
+            mesh::planGrid(corridor, origin, range / 8, {}, start, boxes) == 0 || boxes.size() != 1) {
+            throw std::runtime_error("invalid grid preflight or duplicate box");
+        }
+    }
+}
+
+} // namespace
+
+/**
+ * @brief 验证三维折线、薄段和大框的 W 等值面提取。
+ * @return 所有检查通过时返回零。
+ */
+int main() {
+    const Bounds bounds{{-6, -5, -3}, {6, 5, 4}};
+    const std::vector<Vec3> seed{{-3, 0, 0}, {1, 0, 0.5}, {1, 2, 1.5}};
+    const auto map = ObstacleIndex::fromOccupiedVoxels({{0, 1, 0.5}, {2, 2, 1}, {-2, -1, 0}}, 0.25);
+    const auto result = SmoothUnionGenerator().generate(seed, map, bounds);
+    if (!result) {
+        throw std::runtime_error(result.message);
+    }
+    checkSurface(result.corridor, mesh::extract(result.corridor));
+    thinCorridor();
+    extractionLimits();
+    gridOverflow();
+    return 0;
 }

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Field.hpp"
+#include "Audit.hpp"
 #include "../Runtime.hpp"
 #include <Eigen/Geometry>
 
@@ -19,7 +19,7 @@ struct Scene {
     const ObstacleIndex& map;
     const SmoothUnionOptions& options;
     Deadline& deadline;
-    double padding; ///< 含证书和浮点保护量的分离净空（米）。
+    long double padding; ///< 含证书和浮点保护量的分离净空（米）。
 };
 
 /** @brief 尚无同面见证的原始实体；按中心到保护段距离平方（平方米）排序。 */
@@ -37,17 +37,30 @@ struct Candidate {
  */
 inline std::vector<int> candidates(const Scene& scene, const SmoothUnionCell& cell) {
     std::vector<int> ids;
-    const Vec3 pad = Vec3::Constant(scene.padding);
+    const Vec3 pad = Vec3::Constant(std::nextafter(static_cast<double>(scene.padding), infinity));
     scene.map.query(cell.lower - pad, cell.upper + pad, ids);
+    scene.deadline.check();
 
     // 宽相的体素外接球仅用于查全；轴向半宽必须取实体半边长。
 
+    constexpr double fast_roundoff = 16 * std::numeric_limits<double>::epsilon();
     const double half = scene.map.voxelHalfWidth();
+    const double padding_upper = std::nextafter(static_cast<double>(scene.padding), infinity);
+    const Vec3 box_scale = cell.lower.cwiseAbs().cwiseMax(cell.upper.cwiseAbs());
     ids.erase(std::remove_if(ids.begin(), ids.end(), [&](int id) {
         scene.deadline.obstacle();
         const auto& obstacle = scene.map.obstacles()[id];
         const double extent = half > 0 ? half : obstacle.radius;
-        return cell.lowerBound(obstacle.center) >= scene.padding + extent;
+        const double reach = extent + padding_upper;
+        for (int axis = 0; axis < cell.lower.size(); ++axis) {
+            const double center = obstacle.center[axis];
+            const double scale = std::abs(center) + box_scale[axis] + reach;
+            if (std::max(cell.lower[axis] - center, center - cell.upper[axis]) - reach >
+                fast_roundoff * scale) {
+                return true;
+            }
+        }
+        return false;
     }), ids.end());
     return ids;
 }
@@ -142,10 +155,11 @@ inline SmoothUnionFace separatingFace(const Scene& scene, const SmoothUnionCell&
     // 体素用半边长乘法向一范数，球用自身半径；不使用体素的外接球半径。
 
     const Vec3 normal = separation / distance;
-    const double reach = scene.map.supportExtent(obstacle.id, normal) + scene.padding;
-    const SmoothUnionFace face{normal, normal.dot(obstacle.center) - reach};
+    const auto projection = projectionLimit(normal, scene.map.obstacles()[obstacle.id], half, scene.padding);
+    const long double bound = projection.limit - 4 * projection.error;
+    const SmoothUnionFace face{normal, std::nextafter(static_cast<double>(bound), -infinity)};
     constexpr double minimum_slack = 1e-7;
-    if (!std::isfinite(face.bound) ||
+    if (!std::isfinite(face.bound) || !projection.separates(face.bound) ||
         !(std::max(face.signedDistance(cell.first), face.signedDistance(cell.last)) < -minimum_slack)) {
         throw Failure{Status::InsufficientClearance, "separating face cuts protected segment"};
     }
@@ -183,24 +197,41 @@ inline void inflate(const Scene& scene, const std::vector<int>& ids, SmoothUnion
         active.push_back({center, (offset - fraction * edge).squaredNorm(), id});
     }
 
-    // 仅移除由本面完整隔开的实体；不同球的支撑半宽不可共用。
+    // 仅移除由本面完整隔开的实体；先走双精度误差带快判，近边界时回退长双精度复核。
 
-    constexpr double projection_tolerance = 1e-12;
-    const bool voxels = scene.map.voxelHalfWidth() > 0;
+    constexpr double fast_roundoff = 64 * std::numeric_limits<double>::epsilon();
+    const double half_double = scene.map.voxelHalfWidth();
+    const long double half = half_double;
+    const bool voxels = half_double > 0;
+    const double padding_double = static_cast<double>(scene.padding);
     while (!active.empty()) {
         scene.deadline.check();
         if (cell.faces.size() >= scene.options.max_faces_per_cell) {
             throw Failure{Status::Capacity, "face capacity exceeded"};
         }
         const auto nearest = std::min_element(active.begin(), active.end(),
-            [](const Candidate& left, const Candidate& right) {
+            [&](const Candidate& left, const Candidate& right) {
+                scene.deadline.obstacle();
                 return left.cost < right.cost;
             });
         const auto face = separatingFace(scene, cell, *nearest);
-        const double extent = scene.map.supportExtent(nearest->id, face.normal);
+        const Vec3 abs_normal = face.normal.cwiseAbs();
+        const double abs_bound = std::abs(face.bound);
+        const double voxel_extent = voxels ? half_double * abs_normal.sum() : 0.0;
         const auto remaining = std::remove_if(active.begin(), active.end(), [&](const Candidate& item) {
-            const double support = voxels ? extent : scene.map.supportExtent(item.id, face.normal);
-            return face.signedDistance(item.center) >= support + scene.padding - projection_tolerance;
+            scene.deadline.obstacle();
+            const double support = voxels ? voxel_extent : scene.map.obstacles()[item.id].radius;
+            const double margin = face.normal.dot(item.center) - face.bound - support - padding_double;
+            const double band = fast_roundoff *
+                                (abs_normal.dot(item.center.cwiseAbs()) + abs_bound + support + padding_double);
+            if (margin > band) {
+                return true;
+            }
+            if (margin < -band) {
+                return false;
+            }
+            const auto& obstacle = scene.map.obstacles()[item.id];
+            return projectionLimit(face.normal, obstacle, half, scene.padding).separates(face.bound);
         });
         if (remaining == active.end()) {
             throw Failure{Status::NumericalFailure, "separating plane made no progress"};

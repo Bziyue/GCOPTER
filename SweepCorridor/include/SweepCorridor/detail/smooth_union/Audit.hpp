@@ -4,6 +4,41 @@
 
 namespace SweepCorridor::internal::smooth_union {
 
+/** @brief 扣除实体支撑半宽和净空后的截距上限，以及投影计算的绝对误差界（米）。 */
+struct Projection {
+    static constexpr long double roundoff = 16 * std::numeric_limits<long double>::epsilon();
+    long double limit;
+    long double error;
+
+    /**
+     * @brief 计入截距相减的误差，拒绝落入抵消误差带的证书。
+     * @param bound 导出的世界面截距（米）。
+     * @return 净空余量的保守下界严格为正时为真。
+     */
+    bool separates(double bound) const {
+        return limit - bound > error + roundoff * std::abs(bound);
+    }
+};
+
+/**
+ * @brief 按各乘积绝对值之和估计点积、法向长度、支撑投影和相减的舍入误差。
+ * @param normal 世界面外法向。
+ * @param obstacle 原始球或体素外接球（米）。
+ * @param half 体素半边长（米），球和点为零。
+ * @param padding 实体要求的净空（米）。
+ * @return 最小投影扣除净空后的截距上限及其误差界。
+ */
+inline Projection projectionLimit(const Vec3& normal, const Sphere& obstacle, long double half,
+                                  long double padding) {
+    const auto precise = normal.cast<long double>().eval();
+    const auto products = precise.cwiseProduct(obstacle.center.cast<long double>()).eval();
+    const long double length = precise.norm();
+    const long double extent = half > 0 ? half * precise.cwiseAbs().sum() : obstacle.radius * length;
+    const long double clearance = padding * length;
+    const long double scale = products.cwiseAbs().sum() + extent + clearance;
+    return {products.sum() - extent - clearance, Projection::roundoff * scale};
+}
+
 /**
  * @brief 独立复核世界框面和所有法向，不依赖生成器的局部框计算。
  * @param cell 已导出的世界单元（米）。
@@ -46,22 +81,8 @@ inline bool auditBox(const SmoothUnionCell& cell, const Bounds& world, long doub
  */
 inline bool separated(const SmoothUnionCell& cell, const Sphere& obstacle, long double half,
                       long double padding) {
-    const auto center = obstacle.center.cast<long double>().eval();
     for (const auto& face : cell.faces) {
-        const auto normal = face.normal.cast<long double>().eval();
-        const long double length = normal.norm();
-        long double projection = 0;
-        if (half > 0) {
-            // 每轴取投影较小的端点，组合即八角中最不利的同一个角点。
-
-            for (int axis = 0; axis < normal.size(); ++axis) {
-                const long double corner = center[axis] - std::copysign(half, normal[axis]);
-                projection += normal[axis] * corner;
-            }
-        } else {
-            projection = normal.dot(center) - obstacle.radius * length;
-        }
-        if (projection - face.bound >= padding * length) {
+        if (projectionLimit(face.normal, obstacle, half, padding).separates(face.bound)) {
             return true;
         }
     }
