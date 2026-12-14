@@ -20,7 +20,7 @@ void checkNaturalContinuity(const cubic::Geometry& geometry, double length) {
 void capDirections(){
   // Correlated cap directions exercise both adding an initially feasible
   // constraint and dropping an initially violated one from the active set.
-  h3::Model model(cubic::SeedReference::fromSeed({{-2,0,0},{2,0,0}},1,.4,1.5).geometry());
+  auto model=h3::Model::fromSeed({{-2,0,0},{2,0,0}},1,.4,1.5);
   const int n=model.x.size();Eigen::MatrixXd a=Eigen::MatrixXd::Zero(2,n);
   a.block<1,3>(0,0)=h3::inwardCapNormal(model,0).transpose();
   a.block<1,3>(1,n-6)=h3::inwardCapNormal(model,1).transpose();
@@ -45,7 +45,7 @@ void blockSolve(){
   assert((dense*answer-rhs).norm()<1e-12);assert((a.multiply(rhs)-dense*rhs).norm()<1e-12);
 }
 void exactRepresentation(){
-  const auto reference=cubic::SeedReference::fromSeed({{0,0,0},{1,.4,0},{2,1,.3}},.4,.4,1.5,{0,.09,.4,.71,1}).geometry();
+  const auto reference=h3::Model::fromSeed({{0,0,0},{1,.4,0},{2,1,.3}},.4,.4,1.5,{0,.09,.4,.71,1}).geometry();
   h3::Model m(reference);const auto h=m.geometry();double error=0;
   for(int k=0;k<101;++k){const double u=k/100.;const auto a=reference.section(u),b=h.section(u);int span;Eigen::Vector2d weights;const auto c=m.section(m.x,u,span,weights);
     error=std::max({error,(a.center-b.center).norm(),(a.shape-b.shape).norm(),(a.first-b.first).norm(),(a.second-b.second).norm(),(a.shape_second-b.shape_second).norm(),(b.first-c.first).norm(),(b.shape_second-c.shape_second).norm()});}
@@ -71,14 +71,98 @@ void affineOffsetPruning(){
   const auto y=g.geometry(x);for(int i=0;i<4;++i){const auto v=g.supports[i].project(y);assert(v[0]>v.tail<2>().norm());}
   const auto violation=g.supports.back().project(y);assert(violation[0]<violation.tail<2>().norm());
 }
+/** @brief 核对三参数障碍和物理弯曲能的中心差分。
+ * @return 无；解析梯度、曲率或边界不符时触发断言。
+ */
+void mathKernels() {
+    constexpr double epsilon = 1e-6;
+    const auto evaluate = [](const sc::Vec3& radii) {
+        Eigen::Matrix2d matrix;
+        matrix << radii.x(), radii.y(), radii.y(), radii.z();
+        h3::BarrierJet jet;
+        assert(h3::logDetBarrier(matrix, .7, 1, jet));
+        return jet;
+    };
+    const sc::Vec3 radii(.6, -.13, .9);
+    const auto barrier = evaluate(radii);
+    for (int axis = 0; axis < 3; ++axis) {
+        const sc::Vec3 offset = epsilon * sc::Vec3::Unit(axis);
+        const auto plus = evaluate(radii + offset), minus = evaluate(radii - offset);
+        assert(std::abs((plus.value - minus.value) / (2 * epsilon) - barrier.gradient[axis]) < 1e-8);
+        assert(((plus.gradient - minus.gradient) / (2 * epsilon) - barrier.hessian.col(axis)).norm() < 1e-8);
+    }
+    h3::BarrierJet invalid;
+    assert(!h3::logDetBarrier(-Eigen::Matrix2d::Identity(), 1, 1, invalid));
+
+    // 扰动一个世界通道，验证非单位段宽和非单位弧长的缩放。
+
+    const h3::BendingKernel kernel(h3::bendingRule.front(), .37, 4.5, 1.25);
+    const h3::V9 acceleration = h3::V9::LinSpaced(-1., 1.);
+    const double coefficient = kernel.nodal[0];
+    const h3::V9 perturbation = epsilon * coefficient * h3::V9::Unit(h3::worldAxisV);
+    const h3::V9 plus = acceleration + perturbation, minus = acceleration - perturbation;
+    const double derivative = (kernel.energy(plus) - kernel.energy(minus)) / (2 * epsilon);
+    assert(std::abs(derivative - kernel.gradient(acceleration, coefficient)[h3::worldAxisV]) < 1e-8);
+    const h3::V9 curvature = (kernel.gradient(plus, coefficient) - kernel.gradient(minus, coefficient)) / (2 * epsilon);
+    assert(std::abs(curvature[h3::worldAxisV] - kernel.hessian(coefficient, coefficient)) < 1e-8);
+    const sc::Vec3 center = sc::Vec3::Zero(), step(2, 0, 0);
+    assert(h3::ballBoundary(center, step, 1).clip(1) == .5);
+    assert(h3::coneBoundary({1,0,0}, {0,2,0}).clip(1) == .5);
+    assert(h3::spdBoundary(Eigen::Matrix2d::Identity(), -2 * Eigen::Matrix2d::Identity()).clip(1) == .5);
+}
+
+/** @brief 检查默认配置、非均匀输入采样、净空、细网格容量和法向推进证书。
+ * @return 无；若有效性判断或生成结果与契约不一致则断言失败。
+ */
+void nativeInitialization() {
+    sc::Options options;
+    h3::OptimizerSettings settings;
+    assert(sc::internal::GeometryOptions{}.isValid() && options.isValid() && settings.isValid());
+    assert(options.control_spacing == .4 && options.local_range == 3 && options.min_radius == .03);
+    assert(settings.jointBending() == 3 && settings.endBending() == 1);
+    settings.bending_weight *= 2;
+    assert(settings.jointBending() == 6 && settings.endBending() == 2);
+    settings.refresh_fraction = std::numeric_limits<double>::quiet_NaN();
+    assert(!settings.isValid());
+    settings = {};
+    options.local_range = 0;
+    assert(!options.isValid());
+    options = {};
+    const std::vector<sc::Vec3> seed{{0,0,0},{.2,0,0},{2,0,0}};
+    const sc::Bounds bounds{{-5,-5,-5},{5,5,5}};
+    const sc::ObstacleIndex obstacles({{{1,.8,0},.1}});
+    const auto model = h3::Model::fromSeed(seed, .5, obstacles, bounds, options, .6);
+    assert(model.basis.count == 5 && model.reference.front() == seed.front() && model.reference.back() == seed.back());
+    for (int node = 0; node < model.basis.count; ++node) {
+        assert(std::abs(model.reference[node].x() - .5 * node) < 1e-13);
+        assert((model.frames[node].transpose()*model.frames[node]).isIdentity(1e-12));
+    }
+    assert(model.x[h3::stateOffset(2)+h3::radiusXX] < model.x[h3::radiusXX]);
+    checkNaturalContinuity(model.geometry(), 2);
+    assert(cubic::certify(model.geometry(), {}, 9, settings.regularity(2)).safe());
+
+    // 粗分三段提升后需要七个节点；细分五段只需六个。
+
+    const sc::ObstacleIndex empty({});
+    options.max_controls = 6;
+    const auto result = sc::Generator(options).generate(seed, empty, bounds);
+    assert(result && !result.metrics.coarse_start_used && result.metrics.controls == 6);
+    assert(sc::certify(result.corridor,result.support_planes,2).safe());
+    assert(!sc::certify(result.corridor,result.support_planes,1e6).safe());
+    options.max_controls = 5;
+    assert(sc::Generator(options).generate(seed, empty, bounds).status == sc::Status::Capacity);
+}
+
 int main(){
+  mathKernels();
+  nativeInitialization();
   capDirections();
   blockSolve();
   affineOffsetPruning();
   exactRepresentation();
   const std::vector<sc::Vec3> seed{{-2,0,0},{0,.4,.2},{2,.3,.5}};
   sc::Options options;const sc::Bounds bounds{{-10,-10,-10},{10,10,10}};sc::ObstacleIndex empty({});
-  h3::Model model(cubic::SeedReference::fromSeed(seed,.5,.4,1.5).geometry());auto x=model.x;
+  auto model=h3::Model::fromSeed(seed,.5,.4,1.5);auto x=model.x;
   for(int i=0;i<model.basis.count;++i)x.segment<3>(6*i)=.003*sc::Vec3(std::sin(i),std::cos(i),std::sin(2*i));
   const auto g=model.geometry(x);const double u=.371;const auto section=g.section(u);
   const sc::Vec3 point=section.point(Eigen::Vector2d(.3,.2));h3::Anchor anchor;anchor.u=u+.01;
@@ -117,7 +201,7 @@ int main(){
   checkNaturalContinuity(model.geometry(), seedLength(seed));
   model.jets = saved;
   model.cacheQuadrature();
-  h3::JetMetrics jm;h3::updateJets(model,planes,jm,deadline,false);assert(cubic::certify(model.geometry(),planes).safe());
+  h3::JetMetrics jm;h3::updateJets(model,planes,jm,deadline,false,settings.regularity(seedLength(seed)));assert(cubic::certify(model.geometry(),planes).safe());
   const std::vector<sc::Vec3> straight{{-2,0,0},{2,0,0}};
   auto result=h3::generate(straight,empty,bounds,options,settings);
   std::cout<<sc::statusName(result.status)<<' '<<result.message<<'\n';assert(result.status==sc::Status::Success);

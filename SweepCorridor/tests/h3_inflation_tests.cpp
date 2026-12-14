@@ -39,7 +39,7 @@ void voxelDistances() {
 
 void subdivision() {
   const std::vector<sc::Vec3> seed{{0,0,0},{2,.5,0},{4,.6,.4}};
-  const auto reference=cubic::SeedReference::fromSeed(seed,.8,.25,1.5).geometry();
+  const auto reference=h3::Model::fromSeed(seed,.8,.25,1.5).geometry();
   h3::Model old(reference);
   old.x[0]=-.2;old.x[old.x.size()-6]=.3;
   const auto coarse=old.geometry();
@@ -82,7 +82,7 @@ void voxelIndexQueries() {
 }
 
 void movingCaps() {
-  h3::Model model(cubic::SeedReference::fromSeed({{-2,0,0},{2,0,0}},.45,.6,1.).geometry());
+  auto model=h3::Model::fromSeed({{-2,0,0},{2,0,0}},.45,.6,1.);
   for(int i=0;i<model.basis.count;++i) {
     model.x.segment<3>(6*i)<<1.5*(model.basis.breaks[i]-.5),.04,-.03;
     model.jets[i][0]+=1.5;
@@ -99,11 +99,8 @@ void movingCaps() {
   std::vector<cubic::V9> dj(model.basis.count);
   for(auto& j:dj)j.setRandom();
   double predicted=0;
-  const double tail=h3::capVolume(model,model.x,a,[&](int span,const cubic::Curve<3,cubic::V9>& g) {
-    const double h=model.basis.breaks[span+1]-model.basis.breaks[span];
-    predicted+=(g[0]+g[1]).dot(model.nodeDirection(dx,span))+
-               (g[2]+g[3]).dot(model.nodeDirection(dx,span+1))+
-               (h/3)*(g[1].dot(dj[span])-g[2].dot(dj[span+1]));
+  const double tail=h3::pullCapVolume(model,model.x,a,1.,[&](int node,const h3::CapGradient& derivative) {
+    predicted+=derivative.value.dot(model.nodeDirection(dx,node))+derivative.jet.dot(dj[node]);
   });
   const auto initial=model;
   auto evaluate=[&](double t) {

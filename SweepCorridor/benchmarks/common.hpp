@@ -128,15 +128,14 @@ inline sc::Options optionsFor(const std::vector<sc::Vec3>& seed, const sc::Bound
 
 /** 五点 Gauss 积分计算扫掠体积；重叠区域按参数覆盖次数计入。 */
 inline double sweptVolume(const cubic::Geometry& geometry) {
-    using sc::internal::h3::gaussNodes;
-    using sc::internal::h3::gaussWeights;
+    using sc::internal::h3::volumeRule;
     double volume = 0;
     for (std::size_t span = 0; span < geometry.pieces(); ++span) {
         const auto curve = geometry.curve(span);
         const double width = geometry.breaks[span + 1] - geometry.breaks[span];
-        for (std::size_t index = 0; index < gaussNodes.size(); ++index) {
-            const auto section = cubic::evaluate<3>(curve, gaussNodes[index], width);
-            volume += std::acos(-1.) * width * gaussWeights[index] *
+        for (const auto& point : volumeRule) {
+            const auto section = cubic::evaluate<3>(curve, point.position, width);
+            volume += std::acos(-1.) * width * point.weight *
                       section.shape.col(0).cross(section.shape.col(1)).dot(section.first);
         }
     }

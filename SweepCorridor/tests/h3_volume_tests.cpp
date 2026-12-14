@@ -3,18 +3,23 @@
 namespace h3=SweepCorridor::internal::h3;
 int main(){
   std::vector<sc::Vec3> seed{{0,0,0},{1,.4,.2},{2,1,.3},{3,1,1}};
-  h3::Model m(cubic::SeedReference::fromSeed(seed,.4,.4,1.5,{0,.09,.4,.71,1}).geometry());
+  auto m=h3::Model::fromSeed(seed,.4,.4,1.5,{0,.09,.4,.71,1});
   const double length=seedLength(seed);auto geometry=m.geometry();const double volume=h3::sweptVolume(m,m.x);
   sc::Options options;const sc::Bounds bounds{{-10,-10,-10},{10,10,10}};sc::ObstacleIndex empty({});
   cubic::QueryCache cache;cubic::CoverMetrics metrics;cubic::Deadline deadline(10000,cubic::Clock::now());
   cubic::CoverLayout layout(m.basis.breaks,seed,bounds,options);
   auto cover=cubic::mapCover(geometry,empty,bounds,options,cache,metrics,deadline,layout,false);
-  std::vector<std::vector<int>> ids(geometry.pieces());
+
   const auto original=cover;for(auto p:original){p.begin=.17;p.end=.83;cover.push_back(p);}
-  for(int i=0;i<int(cover.size());++i)ids[cover[i].span].push_back(i);
+  h3::GroupBuildMetrics grouping;
+  const auto groups=h3::buildSupportGroups(m,cover,grouping);
+  std::vector<std::vector<const h3::NodalGroup*>> by_node(m.basis.count);
+  for(const auto& group:groups->groups)
+      for(int index=0;index<group.count;++index)
+          by_node[group.first/h3::stateSize+index].push_back(&group);
   double energy_error=0;
   for(int node=0;node<m.basis.count;++node){
-    h3::JointPatch patch(m,geometry,node,length,options,1.,cover,ids);
+    h3::JointPatch patch(m,geometry,node,length,options,1.,by_node[node]);
     const h3::V15 d=.01*h3::V15::Random();double actual=0;
     for(int span=patch.patch.begin;span<patch.patch.end;++span){
       const double h=m.basis.breaks[span+1]-m.basis.breaks[span];
@@ -29,7 +34,7 @@ int main(){
     energy_error=std::max(energy_error,std::abs(actual-patch.energy_gradient.dot(d)-.5*d.dot(patch.energy_hessian*d)));
   }
   std::cout<<"joint_closed_energy_error="<<energy_error<<std::endl;assert(energy_error<1e-10);
-  h3::JointPatch joint(m,geometry,2,length,options,1.,cover,ids);
+  h3::JointPatch joint(m,geometry,2,length,options,1.,by_node[2]);
   const h3::V15 direction=.005*h3::V15::Random();h3::V15 gradient;h3::M15 hessian;
   joint.objective(direction,volume,.001,&gradient,&hessian);
   double joint_gradient_error=0,joint_hessian_error=0;
@@ -42,14 +47,14 @@ int main(){
   assert(joint_gradient_error<1e-7&&joint_hessian_error<1e-6);
   m.x.segment<3>(6)+=sc::Vec3(.003,-.002,.001);m.jets[3]+=.01*h3::V9::Random();m.cacheQuadrature();
   const auto moved=m.geometry();joint.refresh(moved);
-  h3::JointPatch rebuilt(m,moved,2,length,options,1.,cover,ids);h3::V15 ga,gb;h3::M15 ha,hb;
+  h3::JointPatch rebuilt(m,moved,2,length,options,1.,by_node[2]);h3::V15 ga,gb;h3::M15 ha,hb;
   const double ca=joint.objective(direction,volume,.001,&ga,&ha),cb=rebuilt.objective(direction,volume,.001,&gb,&hb);
   std::cout<<"joint_refresh_error="<<std::max({std::abs(ca-cb),(ga-gb).norm(),(ha-hb).norm()})<<std::endl;
   assert(std::abs(ca-cb)<1e-11&&(ga-gb).norm()<1e-10&&(ha-hb).norm()<1e-10);
   h3::Problem assembled(m,cover,length,options,h3::OptimizerSettings{}, {},nullptr,false);
   std::vector<const h3::NodalGroup*> shared;
   for(const auto& g:assembled.geometry->groups)if(g.first/6<=2&&2<g.first/6+g.count)shared.push_back(&g);
-  h3::JointPatch reused(m,moved,2,length,options,1.,cover,ids,&shared);h3::V15 gc;h3::M15 hc;
+  h3::JointPatch reused(m,moved,2,length,options,1.,shared);h3::V15 gc;h3::M15 hc;
   const double cc=reused.objective(direction,volume,.001,&gc,&hc);
   std::cout<<"joint_reuse_error="<<std::max({std::abs(cc-cb),(gc-gb).norm(),(hc-hb).norm()})<<std::endl;
   assert(std::abs(cc-cb)<1e-11&&(gc-gb).norm()<1e-10&&(hc-hb).norm()<1e-10);

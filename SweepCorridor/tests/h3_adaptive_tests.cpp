@@ -3,7 +3,7 @@
 namespace h3=SweepCorridor::internal::h3;
 int main(){
   std::vector<sc::Vec3> seed{{0,0,0},{2,0,0},{4,0,0}};
-  h3::Model m(cubic::SeedReference::fromSeed(seed,.4,.4,1.5,{0,.09,.4,.71,1}).geometry());
+  auto m=h3::Model::fromSeed(seed,.4,.4,1.5,{0,.09,.4,.71,1});
   for(int i=0;i<m.basis.count;++i){m.x[6*i]=.3*(2*m.basis.breaks[i]-1);m.jets[i][0]+=.6;}
   m.cacheQuadrature();sc::Options options;const sc::Bounds bounds{{-10,-10,-10},{10,10,10}};sc::ObstacleIndex empty({});
   cubic::QueryCache cache;cubic::CoverMetrics metrics;cubic::Deadline deadline(10000,cubic::Clock::now());
@@ -33,7 +33,7 @@ int main(){
     for(int j=0;j<patch.size;++j){Eigen::VectorXd plus=d,minus=d;plus[j]+=1e-6;minus[j]-=1e-6;
       auto a=anchors,b=anchors;patch.assign(plus);const double fp=patch.anchorCost(a,mu);patch.assign(minus);const double fm=patch.anchorCost(b,mu);
       anchor_error=std::max(anchor_error,std::abs((fp-fm)/2e-6-ag[j]));}
-    patch.assign(d);assert(patch.regular(d));
+    patch.assign(d);assert(patch.regular(d,h3::OptimizerSettings{}.regularity(length)));
     const Eigen::VectorXd step=.001*Eigen::VectorXd::Random(patch.size);const auto line=patch.prepareLine(d,step,mu);
     for(double alpha:{0.,.2,.7,1.}){
       const double approximate=line.delta(alpha)-std::log1p(alpha*patch.volume_gradient.dot(step)/total);
@@ -51,9 +51,12 @@ int main(){
   cubic::QueryCache local_cache;cubic::CoverMetrics local_metrics;
   auto before=cubic::mapCover(m.geometry(),obstacles,bounds,options,local_cache,local_metrics,deadline,layout,false);
   m.x[7]+=.03;const auto current=m.geometry();
-  const auto complete=cubic::mapCover(current,obstacles,bounds,options,local_cache,local_metrics,deadline,layout,false);
+  auto local_settings=settings;
+  local_settings.cover_group_size=1;
+  local_settings.separator_scale=h3::SeparatorScale::Span;
+  const auto complete=h3::inflationCover(current,obstacles,bounds,options,local_cache,local_metrics,deadline,layout,local_settings);
   std::vector<unsigned char> selected(current.pieces(),0);selected[0]=selected[1]=1;h3::JetMetrics jm;
-  auto local_settings=settings;local_settings.cover_group_size=1;local_settings.separator_scale=h3::SeparatorScale::GroupOnlyDuringInflation;
+
   auto updated=before;const auto refreshed=h3::refreshCover(current,updated,selected,obstacles,bounds,options,local_cache,local_metrics,layout,jm,deadline,local_settings);
   assert(jm.refresh_spans==2&&jm.refresh_cache_hits==2&&jm.refresh_failures==0);
   for(int span=0;span<int(current.pieces());++span){std::vector<sc::internal::detail::SupportPlane> a,b;
@@ -64,7 +67,7 @@ int main(){
   assert(cubic::certify(current,updated).safe());
   h3::GroupBuildMetrics grouping;auto local_groups=h3::buildSupportGroups(m,updated,grouping,&selected);
   std::vector<unsigned char> nodes(m.basis.count,0);nodes[1]=1;settings.joint_sweeps=1;
-  h3::optimizeJointJets(m,updated,length,options,settings,jm,deadline,local_groups.get(),&nodes);
+  h3::optimizeJointJets(m,length,options,settings,jm,deadline,*local_groups,&nodes);
   const auto refined=m.geometry();assert(cubic::certify(refined,updated).safe());
   for(int span=2;span<int(current.pieces());++span)for(int j=0;j<4;++j)assert(current.controls[4*span+j]==refined.controls[4*span+j]);
   settings.joint_sweeps=2;settings.refresh_fraction=.2;settings.refresh_rounds=1;

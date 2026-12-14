@@ -111,10 +111,9 @@ void verifyAndExport(const sc::Result& result, const std::vector<sc::Vec3>& seed
                      const fs::path& output, std::ostream& report) {
     const double length = seedLength(seed);
     const cubic::Geometry geometry{result.corridor.knots(), result.corridor.controls()};
-    const auto requirement = sc::internal::h3::OptimizerSettings{}.regularity(length);
-    const auto cert = cubic::certify(geometry, result.support_planes, options.certificate_depth, requirement);
+    const auto cert = sc::certify(result.corridor, result.support_planes, length);
     const double error = continuityError(geometry, length);
-    if (!cert.safe() || !(error <= 1e-7))
+    if (!cert.safe() || !(error < 1e-12) || !(cert.cone_relative_margin >= .15))
         throw std::runtime_error("support, Jacobian or C1 verification failed");
     const double pad = options.robot_radius + options.safety_margin + options.certificate_margin;
     if (!sc::benchmark::auditObstacleCover(geometry, result.support_planes, map, pad))
@@ -139,15 +138,18 @@ void verifyAndExport(const sc::Result& result, const std::vector<sc::Vec3>& seed
 int main(int argc, char** argv) try {
     if (argc < 10 || (argc - 10) % 2)
         throw std::invalid_argument("seed map output xmin ymin zmin xmax ymax zmax "
-                                    "[--mode voxels|points|spheres] [--resolution metres]");
+                                    "[--mode voxels|points|spheres] [--resolution metres] [--repeat count]");
     std::string mode = "voxels";
     double resolution = .25;
+    int repetitions = 1;
     for (int index = 10; index < argc; index += 2) {
         const std::string flag = argv[index];
         if (flag == "--mode")
             mode = argv[index + 1];
         else if (flag == "--resolution")
             resolution = std::stod(argv[index + 1]);
+        else if (flag == "--repeat")
+            repetitions = std::stoi(argv[index + 1]);
         else
             throw std::invalid_argument("unknown option: " + flag);
     }
@@ -162,9 +164,25 @@ int main(int argc, char** argv) try {
     const sc::Bounds bounds{{std::stod(argv[4]), std::stod(argv[5]), std::stod(argv[6])},
                             {std::stod(argv[7]), std::stod(argv[8]), std::stod(argv[9])}};
     const auto options = optionsFor(seed, bounds);
-    const auto start = cubic::Clock::now();
-    const auto result = sc::Generator(options).generate(seed, map, bounds);
-    const double elapsed = cubic::elapsedMs(start);
+    if (repetitions < 1)
+        throw std::invalid_argument("invalid repeat count");
+
+    // 多次测量时先预热，计时不含地图构造、审计和导出。
+
+    std::vector<double> timings;
+    sc::Result result;
+    for (int run = repetitions > 1 ? -1 : 0; run < repetitions; ++run) {
+        const auto start = cubic::Clock::now();
+        auto sample = sc::Generator(options).generate(seed, map, bounds);
+        const double elapsed = cubic::elapsedMs(start);
+        if (run >= 0)
+            timings.push_back(elapsed);
+        if (run > 0 && sample.status != result.status)
+            throw std::runtime_error("inconsistent status across runs");
+        result = std::move(sample);
+    }
+    std::sort(timings.begin(), timings.end());
+    const double elapsed = .5 * (timings[repetitions / 2] + timings[(repetitions - 1) / 2]);
 
     std::ostringstream report;
     report << std::setprecision(17) << "{\"mode\":\"" << mode << "\",\"status\":\""
