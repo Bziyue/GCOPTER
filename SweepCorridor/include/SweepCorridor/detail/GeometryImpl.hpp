@@ -13,18 +13,4 @@ inline Section Geometry::section(double u) const {
   const double h=breaks[i+1]-breaks[i],t=(u-breaks[i])/h;
   return evaluate<3>(curve(i),t,h);
 }
-inline Geometry Geometry::fromCubic(const CubicBasis& b,const std::vector<V9>& values) {
-  Geometry g;g.breaks=b.breaks;g.controls.resize(4*b.spans.size());
-  // For simple cubic knots, extraction rows have 3,2,2,3 nonzero entries.
-  // Retain their accumulation order while skipping six algebraic zeros.
-  constexpr int begin[4]={0,1,1,1},end[4]={3,3,3,4};
-  for(std::size_t i=0;i<b.spans.size();++i) {
-    const auto& s=b.spans[i];
-    for(int j=0;j<4;++j) {
-      auto& v=g.controls[4*i+j];v.setZero();
-      for(int k=begin[j];k<end[j];++k)v+=s.extraction(j,k)*values[s.ids[k]];
-    }
-  }
-  return g;
-}
 }

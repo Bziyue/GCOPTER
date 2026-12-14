@@ -1,22 +1,15 @@
 # 相同初值的走廊轨迹优化对照
 
-该目录提供独立的实验后端。比较 FIRI 与原生三次 C3 椭圆扫掠走廊，不包含可选 Minkowski 截面。
+本实验固定比较 H3 三次 Hermite 椭圆扫掠走廊与 FIRI，使用 SweepCorridor 公共生成器。旧报告仅记录历史结果，不能作为本版的测量值。
 
-**2026-11-03 更新：** 后端已迁入 diff-planner-swarm `7e41f0d` 四头。运行器现在默认 `--constraint bezier --bezier-depth 2`：FIRI 细分片固定关联一个凸多面体；C3 使用控制点与积分点各半权重的位置惩罚；两者速度均使用 Bézier 导数凸包。其余平坦性动力学仍积分。生产 `SplineSFCOptimizer` 同时接入了位置/速度 Bézier 约束，但本实验仍不调用其独立初始化管线。
-
-下文的积分点位置约束说明及旧报告对应 `--constraint sampled`。若要重跑旧目标请显式加该参数；新版 L-BFGS 可能改变迭代结果。`--constraint bezier-controls` 仅用于非凸走廊的纯控制点消融，**不能证明曲线位于扫掠走廊内**。新原理、梯度及实测记录见 `docs/样条库迁移与Bezier约束.md`。
-
-
-生成器现在固定使用 SweepCorridor 的原生 C3 内核，历史 `--shape-mode`
-及 refit/continuation 等实验入口已移除。历史实验代码可从 `92da988` 恢复，
-报告与验证数据保留。本目录是独立的轨迹实验后端，不属于 SweepCorridor 迁移包。
+默认 `--constraint bezier --bezier-depth 2`：FIRI 细分片固定关联一个凸多面体；H3 使用控制点与积分点各半权重的位置惩罚；两者速度均使用 Bézier 导数凸包。其余平坦性动力学仍积分。`--constraint sampled` 使用积分点位置约束。`--constraint bezier-controls` 仅用于非凸走廊的纯控制点消融，**不能证明曲线位于扫掠走廊内**。
 
 两边共用 vendored `SplineTrajectory::QuinticSplineND<3>` 最小 jerk 样条、IdentitySpatialMap、QuadInvTimeMap、L-BFGS 和 GCOPTER 平坦性动力学惩罚。只替换位置走廊约束。原生 `SFCOptimizer::setup` 会先从多面体构造新的 shortestPath 和分段，因此直接调用它不能保证相同初始轨迹；本实验不宣称测量了原生 GCOPTER 完整管线。
 
 ## 固定条件
 
 - 冻结地图、种子路径、世界边界和体素分辨率；记录输入文件 SHA256。
-- 体素采用半径 `sqrt(3)*resolution/2` 的闭球，加机器人 0.20 m、安全余量 0.05 m；走廊另加 0.002 m 证书余量。
+- H3 与独立采样审计使用实心立方体；FIRI 采用半径 `sqrt(3)*resolution/2` 的体素外接球。两边均加机器人 0.20 m、安全余量 0.05 m；走廊另加 0.002 m 证书余量。
 - 两边沿用既有 solid/matched-box 对照：局部扩张范围 3 m、推进距离 7 m。FIRI 原生四次迭代，平面侵蚀后 shortcut；默认直接走廊间距 0.4 m，半轴上限由同一局部包围盒推导，不绑定 1.5 m。
 - 初始位置取原始种子折线等弧长采样，轨迹分段间距 1 m、初始分配速度 2 m/s，起终点速度和加速度为零。两边共用这份前端路径产生的轨迹初值，不各自重新寻路。优化向量哈希必须一致；导出 `initial_waypoints.csv`。
 - 能量权重 1、总时长权重 20。动力学限制及惩罚与仓库 YAML 一致：速度 4 m/s、机体角速度 2.1 rad/s、倾角 1.05 rad、推力 [2,12] N。
@@ -45,11 +38,11 @@ du/dp = -n(u)/f_u
 
 径向违约量是截面内的径向距离 `r*(1-1/sqrt(q))`，其中 `q=||M⁺(p-c)||²>1`。它不是到椭圆的最短欧氏距离；FIRI 的最大平面违约量也不是到多面体的精确欧氏距离。两边用相同的米制平方惩罚权重，但惩罚的数值性质不完全相同，所以质量比较以实际时长、长度、jerk 能量和可行性为主，不直接将两个含罚项目标当成同一目标。
 
-**几何 C2 不等于全空间约束函数 C2。** 走廊未保证全局单射，截面反求可能有多根、分支跳变或 `f_u≈0`。此适配器是局部反求的实验实现，不是任意复杂轨迹上的全局光滑距离场。优化过程中出现的保守选根和不可微切换可能影响耗时和终止；稠密审计中的反求失败计入不通过。
+**节点 C¹ 连续不等于全空间约束函数 C¹ 连续。** 走廊未保证全局单射，截面反求可能有多根、分支跳变或 `f_u≈0`。此适配器是局部反求的实验实现，不是任意复杂轨迹上的全局光滑距离场。优化过程中出现的保守选根和不可微切换可能影响耗时和终止；稠密审计中的反求失败计入不通过。
 
 ## 判定与计时
 
-优化之后逐段做至少 4 倍优化采样数、且时间间隔不超过 5 ms 的独立采样检查，同时重新查询原始闭球障碍 BVH 和世界边界。记录优化节点与稠密节点上的最大走廊违约量，不能把积分点通过当作全轨迹通过。
+优化之后逐段做至少 4 倍优化采样数、且时间间隔不超过 5 ms 的独立采样检查，同时重新查询原始体素障碍 BVH 和世界边界。记录优化节点与稠密节点上的最大走廊违约量，不能把积分点通过当作全轨迹通过。
 
 `sampled_feasible` 要求：障碍穿透不超过 1e-6 m；截面/端面及径向/平面违约不超过 5 mm；动力学限制容差 1%；无截面反求失败。它仅表示此容差下的采样检查通过，**不提供轨迹连续时间碰撞证书，也不表示优化收敛**。单独保留 L-BFGS 状态：1 是相对目标停止、-1008 是达到迭代上限、-1009 是线搜索区间过小。
 
@@ -85,7 +78,7 @@ python3 gcopter/experiments/trajectory/run.py \
 ```sh
 python3 gcopter/experiments/trajectory/smoke.py
 python3 gcopter/experiments/trajectory/summarize.py .scratch/trajectory_comparison \
-  docs/validation/trajectory_comparison docs/相同初值轨迹优化对照.md
+  .scratch/trajectory_comparison/validation/trajectory_comparison .scratch/trajectory_comparison/相同初值轨迹优化对照.md
 ```
 
 生成报告配图（需要 matplotlib）：
@@ -93,8 +86,6 @@ python3 gcopter/experiments/trajectory/summarize.py .scratch/trajectory_comparis
 ```sh
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 prlimit --as=536870912 --cpu=30 \
   python3 gcopter/experiments/trajectory/plot.py \
-  docs/validation/trajectory_comparison/final_dense.json \
-  docs/figures/trajectory_comparison.png
+  .scratch/trajectory_comparison/validation/trajectory_comparison/final_dense.json \
+  .scratch/trajectory_comparison/figures/trajectory_comparison.png
 ```
-
-C3-only replay uses the same executable with `SWEEP_C3_ONLY=1`; `compare_sweep.py` sets it automatically. Default runs compare C3 and FIRI.

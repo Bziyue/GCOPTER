@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "Types.hpp"
-#include "CubicBasis.hpp"
 #include <Eigen/Geometry>
 #include <algorithm>
 #include <array>
@@ -40,6 +39,5 @@ struct Geometry {
     Curve<3,V9> p;std::copy_n(controls.begin()+4*i,4,p.begin());return p;
   }
   Section section(double u) const;
-  static Geometry fromCubic(const CubicBasis& basis,const std::vector<V9>& controls);
 };
 }

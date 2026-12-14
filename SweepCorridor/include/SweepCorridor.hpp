@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-#include "SweepCorridor/detail/ObstacleIndex.hpp"
-#include "SweepCorridor/detail/GeometryImpl.hpp"
-#include "SweepCorridor/detail/CubicOptimizerImpl.hpp"
-#include "SweepCorridor/detail/CubicRefinement.hpp"
-#include "SweepCorridor/detail/SupportPruning.hpp"
-#include "SweepCorridor/detail/CubicSolve.hpp"
-#include "SweepCorridor/detail/CubicGeneratorImpl.hpp"
+#include "SweepCorridor/detail/h3/generator.hpp"
 #include <utility>
 
 namespace SweepCorridor {
@@ -148,12 +142,24 @@ public:
   }
   Differential evaluate(double u,const Vec3& x)const{return detail::differential(section(u),x);}
 };
+/** H3 生成统计。分阶段计时由 Options::profile 控制，计数始终有效。 */
 struct Metrics {
-  double total_ms=0;
-  std::size_t controls=0,constraints=0;
-  int iterations=0,refinements=0;
-  using Solver=internal::cubic::OptimizerMetrics;
-  Solver solver;
+    using Solver = internal::cubic::OptimizerMetrics;
+    Solver solver;
+    double total_ms = 0;
+    std::size_t controls = 0;
+    std::size_t constraints = 0;
+    int iterations = 0;
+    int refinements = 0;
+    int jet_updates = 0;
+    int joint_steps = 0;
+    int end_steps = 0;
+    int refreshed_spans = 0;
+    int shared_obstacle_spans = 0;
+    int area_selected_spans = 0;
+    bool coarse_start_used = false;
+    bool intermediate_radius_used = false;
+    bool core_smoothed = false;
 };
 struct Result {
   Status status=Status::InvalidInput;
@@ -163,26 +169,56 @@ struct Result {
   Metrics metrics;
   explicit operator bool()const{return status==Status::Success;}
 };
+/** 从无碰撞种子生成分段三次、节点一阶连续的 Hermite 走廊。 */
 class Generator {
-  Options options_;
+    Options options_;
+
 public:
-  explicit Generator(Options options={}):options_(std::move(options)){}
-  Result generate(const std::vector<Vec3>& seed,const ObstacleIndex& map,const Bounds& bounds)const {
-    Result out;
-      internal::cubic::OptimizerSettings settings;settings.profile=options_.profile;
-      auto r=internal::cubic::generateCubic(seed,map,bounds,options_,settings);
-      out.status=r.status;out.message=std::move(r.message);
-      out.metrics.total_ms=r.total_ms;out.metrics.controls=r.optimizer.controls;
-      out.metrics.constraints=r.optimizer.constraints;out.metrics.iterations=r.optimizer.steps;
-      out.metrics.refinements=r.refinements;out.metrics.solver=std::move(r.optimizer);
-      if(out){out.corridor.knots_=std::move(r.corridor.breaks);out.corridor.controls_=std::move(r.corridor.controls);
-        out.support_planes=std::move(r.cover);}
-    return out;
-  }
+    explicit Generator(Options options = {}) : options_(std::move(options)) {}
+
+    /** 失败时保留状态与诊断，不导出未通过验证的中间几何。 */
+    Result generate(const std::vector<Vec3>& seed, const ObstacleIndex& map,
+                    const Bounds& bounds) const {
+        internal::h3::OptimizerSettings settings;
+        settings.profile = options_.profile;
+        auto generated = internal::h3::generate(seed, map, bounds, options_, settings);
+        Result out;
+        out.status = generated.status;
+        out.message = std::move(generated.message);
+
+        auto& metrics = out.metrics;
+        metrics.total_ms = generated.total_ms;
+        metrics.controls = generated.optimizer.controls;
+        metrics.constraints = generated.optimizer.constraints;
+        metrics.iterations = generated.optimizer.steps;
+        metrics.refinements = generated.refinements;
+        metrics.solver = std::move(generated.optimizer);
+        metrics.jet_updates = generated.jets.accepted;
+        metrics.joint_steps = generated.jets.joint_steps;
+        metrics.end_steps = generated.jets.end_steps;
+        metrics.refreshed_spans = generated.jets.refresh_spans;
+        metrics.shared_obstacle_spans = generated.cover_metrics.shared_obstacle_spans;
+        metrics.area_selected_spans = generated.jets.area_selected_spans;
+        metrics.coarse_start_used = generated.coarse_start_used;
+        metrics.intermediate_radius_used = generated.intermediate_radius_used;
+        metrics.core_smoothed = generated.jets.core_smoothed;
+
+        if (out) {
+            out.corridor.knots_ = std::move(generated.corridor.breaks);
+            out.corridor.controls_ = std::move(generated.corridor.controls);
+            out.support_planes = std::move(generated.cover);
+        }
+        return out;
+    }
 };
-inline internal::cubic::Certificate certify(const Corridor& corridor,
-    const std::vector<SupportPlane>& planes) {
-  internal::cubic::Geometry g;g.breaks=corridor.knots();g.controls=corridor.controls();
-  return internal::cubic::certify(g,planes);
+using Certificate = internal::cubic::Certificate;
+
+/** 复核导出几何的连续支撑约束与全截面 Jacobian，不重建地图覆盖。 */
+inline Certificate certify(const Corridor& corridor, const std::vector<SupportPlane>& planes) {
+    internal::cubic::Geometry geometry;
+    geometry.breaks = corridor.knots();
+    geometry.controls = corridor.controls();
+    return internal::cubic::certify(geometry, planes, 9,
+                                   internal::h3::OptimizerSettings{}.regularity(0));
 }
 } // namespace SweepCorridor

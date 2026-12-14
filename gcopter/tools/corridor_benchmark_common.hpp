@@ -18,7 +18,7 @@ double ms(Clock::time_point start) {
   return std::chrono::duration<double, std::milli>(Clock::now() - start)
       .count();
 }
-std::vector<Vec3> read(const char* path) {
+inline std::vector<Vec3> read(const char* path) {
   std::ifstream input(path);
   if (!input) throw std::runtime_error("input not found");
   std::vector<Vec3> values;
@@ -90,7 +90,7 @@ struct ExpansionBox {
   double begin, end;
   Bounds bounds;
 };
-std::vector<ExpansionBox> expansionBoxes(const std::vector<Vec3>& seed,
+inline std::vector<ExpansionBox> expansionBoxes(const std::vector<Vec3>& seed,
                                          const Bounds& bounds, double range,
                                          double pad) {
   std::vector<ExpansionBox> boxes;
@@ -113,19 +113,18 @@ std::vector<ExpansionBox> expansionBoxes(const std::vector<Vec3>& seed,
   }
   return boxes;
 }
+/** 用占据体素的外接球侵蚀 FIRI 平面，世界边界只扣除机器人净空。 */
 FiriResult generateFiri(const std::vector<Vec3>& seed,
                         const std::vector<Vec3>& points, Bounds bounds,
-                        double obstacle_radius, double pad, bool solid,
+                        double obstacle_radius, double pad,
                         double range, double progress=7., double certificate_margin=.002) {
   const auto start = Clock::now();
   FiriResult out;
-  const double erosion = solid ? obstacle_radius + pad + certificate_margin : 0;
+  const double erosion = obstacle_radius + pad + certificate_margin;
   // Expand artificial local limits before erosion, so their final nominal
   // range remains 3 m; adjust world bounds to end at the same robot clearance.
-  if (solid) {
-    bounds.lower.array() -= obstacle_radius;
-    bounds.upper.array() += obstacle_radius;
-  }
+  bounds.lower.array() -= obstacle_radius;
+  bounds.upper.array() += obstacle_radius;
   out.polys = cover(seed, points, bounds, progress, range + erosion);
   out.cover_ms = ms(start);
   auto timer = Clock::now();
@@ -142,12 +141,7 @@ FiriResult generateFiri(const std::vector<Vec3>& seed,
   out.total_ms = ms(start);
   return out;
 }
-double quantile(std::vector<double> values, double q) {
-  std::sort(values.begin(), values.end());
-  return values[std::min(values.size() - 1,
-                         std::size_t(std::ceil(q * values.size()) - 1))];
-}
-void list(std::ostream& out, const std::vector<double>& values) {
+inline void list(std::ostream& out, const std::vector<double>& values) {
   out << '[';
   for (std::size_t i = 0; i < values.size(); ++i)
     out << (i ? "," : "") << values[i];

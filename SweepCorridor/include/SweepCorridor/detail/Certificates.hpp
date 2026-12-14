@@ -70,8 +70,7 @@ template<int D> inline bool coneCertificate(const Curve<D,Vec3>& p,double epsilo
   const bool b=coneCertificate<D>(halves.second,epsilon,scale,r,depth+1);
   return a&&b;
 }
-// The historical span-relative check remains available for C3. In the
-// pointwise test each Bernstein coefficient certifies its own disk/axis ratio.
+/** 逐点模式按各 Bernstein 系数约束整张截面相对中心轴的裕量。 */
 struct JacobianRequirement {
   double margin;
   bool pointwise;

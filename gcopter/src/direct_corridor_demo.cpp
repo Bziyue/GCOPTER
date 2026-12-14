@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: MIT
-// GCOPTER mockamap + original Informed RRT* -> C3 or experimental H3 corridor
-// demo.
 #include <ompl/util/RandomNumbers.h>
 #include <unistd.h>
 
@@ -12,10 +10,7 @@
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <iomanip>
 #include <nav_msgs/msg/path.hpp>
-#include <optional>
-#include <future>
 #include "demo_comparison.hpp"
-#include "demo_generation.hpp"
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
@@ -38,9 +33,7 @@ using Marker = visualization_msgs::msg::Marker;
 using Markers = visualization_msgs::msg::MarkerArray;
 namespace {
 namespace sc = SweepCorridor;
-using DisplayCorridor=demo_generation::Corridor;
-using DisplayResult=demo_generation::Result;
-void writeNative(const DisplayCorridor& c,const fs::path& path) {
+void writeNative(const sc::Corridor& c,const fs::path& path) {
   std::ofstream f(path);f<<std::setprecision(17)<<"degree,u0,u1,cx,cy,cz,m00,m10,m20,m01,m11,m21\n";
   for(std::size_t i=0;i<c.controls().size();++i){f<<c.degree<<','<<c.knots()[i/(c.degree+1)]<<','<<c.knots()[i/(c.degree+1)+1];
     for(double v:c.controls()[i]) { f<<','<<v; }
@@ -68,9 +61,6 @@ class DirectDemo final : public rclcpp::Node {
  public:
   DirectDemo() : Node("direct_demo") {
     frame_ = declare_parameter<std::string>("frame", "odom");
-    shape_mode_ = declare_parameter<std::string>("shape_mode", "c3");
-    if (shape_mode_ != "c3" && shape_mode_ != "h3")
-      throw std::invalid_argument("shape_mode must be c3 or h3");
     resolution_ = declare_parameter<double>("resolution", .25);
     const auto b = declare_parameter<std::vector<double>>(
         "bounds", {-25, -25, 0, 25, 25, 5});
@@ -123,12 +113,7 @@ class DirectDemo final : public rclcpp::Node {
     declare_parameter<std::string>("session_dir", session_.string());
     const auto qos = rclcpp::QoS(1).reliable().transient_local();
     firi_pub_=create_publisher<Markers>("~/firi_corridor",qos);
-    c3_trajectory_pub_=create_publisher<Markers>("~/c3_trajectory",qos);
-    firi_trajectory_pub_=create_publisher<Markers>("~/firi_trajectory",qos);
     comparison_pub_=create_publisher<std_msgs::msg::String>("~/comparison",qos);
-    optimize_sub_=create_subscription<std_msgs::msg::Empty>("~/optimize",1,
-        [this](std_msgs::msg::Empty::ConstSharedPtr){startOptimization();});
-    completion_timer_=create_wall_timer(std::chrono::milliseconds(100),[this]{finishOptimization();});
     corridor_pub_ = create_publisher<Markers>("~/corridor", qos);
     sections_pub_ = create_publisher<Markers>("~/cross_sections", qos);
     map_surface_pub_ = create_publisher<Markers>("~/map_surface", qos);
@@ -171,11 +156,8 @@ class DirectDemo final : public rclcpp::Node {
     status("WAITING_FOR_MAP");
     comparisonState("EMPTY");
     RCLCPP_INFO(get_logger(), "session_dir=%s", session_.c_str());
-    RCLCPP_INFO(get_logger(), "shape_mode=%s; local_range=%.2f m",
-                shape_mode_.c_str(), options_.local_range);
+    RCLCPP_INFO(get_logger(), "H3 solid_voxels; local_range=%.2f m", options_.local_range);
   }
-
-  ~DirectDemo() override {if(cancel_)cancel_->store(true);if(job_.valid())job_.wait();}
 
  private:
   Vec3 posePoint(const geometry_msgs::msg::Pose& pose) const {
@@ -243,16 +225,13 @@ class DirectDemo final : public rclcpp::Node {
     selection_pub_->publish(markers);
   }
   void clearOutput() {
-    ++epoch_;
-    if(cancel_)cancel_->store(true);
-    ready_=false;stored_seed_.clear();stored_corridor_=sc::Corridor{};stored_firi_={};
     comparisonState("EMPTY");
     Markers m;
     Marker clear;
     clear.action = Marker::DELETEALL;
     m.markers.push_back(clear);
     corridor_pub_->publish(m);
-    firi_pub_->publish(m);c3_trajectory_pub_->publish(m);firi_trajectory_pub_->publish(m);
+    firi_pub_->publish(m);
     sections_pub_->publish(m);
     nav_msgs::msg::Path p;
     p.header.frame_id = frame_;
@@ -365,16 +344,8 @@ class DirectDemo final : public rclcpp::Node {
           centers.push_back(p);
         }
       if (centers.empty()) throw std::runtime_error("empty occupied map");
-      if (shape_mode_ == "h3") {
-        map_ = std::make_shared<ObstacleIndex>(
-            ObstacleIndex::fromOccupiedVoxels(centers, resolution_));
-      } else {
-        const double radius = std::sqrt(3.) * .5 * resolution_;
-        std::vector<Sphere> spheres;
-        spheres.reserve(centers.size());
-        for (const auto& p : centers) spheres.push_back({p, radius});
-        map_ = std::make_shared<ObstacleIndex>(std::move(spheres));
-      }
+      map_ = std::make_shared<ObstacleIndex>(
+          ObstacleIndex::fromOccupiedVoxels(centers, resolution_));
       ++map_version_;
       map_ms_ = milliseconds(start);
       writePoints(session_ / ("map_" + std::to_string(map_version_) + ".xyz"),
@@ -443,8 +414,7 @@ class DirectDemo final : public rclcpp::Node {
         search_range_);
     const double search_ms = milliseconds(begin);
     std::string outcome = "SEARCH_FAILED";
-    DisplayResult result;
-    double adapter_ms=0;
+    sc::Result result;
     bool valid_seed=false;
     sc::Options request_options = options_;
     if (std::isfinite(cost) && seed.size() >= 2 &&
@@ -478,20 +448,19 @@ class DirectDemo final : public rclcpp::Node {
           request_options.max_radius = .5 * diagonal + .001;
           request_options.max_offset = diagonal + .001;
         }
-        result=demo_generation::generate(shape_mode_=="h3",seed,*map_,bounds_,request_options);
+        result = sc::Generator(request_options).generate(seed, *map_, bounds_);
         outcome=result?"PASS":sc::statusName(result.status);
       } else
         outcome = "SEARCH_EDGE_COLLISION";
     }
-    double firi_ms=0;
-    if(valid_seed) {
-      try {
-        stored_firi_=demo_comparison::buildFiri(seed,*map_,bounds_,request_options);
-        firi_ms=stored_firi_.milliseconds;
-        stored_seed_=seed;stored_dir_=dir;ready_=bool(result)&&shape_mode_=="c3";
-        if(ready_)stored_corridor_=result.corridor.c3();
-        publishFiri();
-      } catch(const std::exception& e) {RCLCPP_WARN(get_logger(),"FIRI: %s",e.what());}
+    demo_comparison::FiriCorridor firi;
+    if (valid_seed) {
+        try {
+            firi = demo_comparison::buildFiri(seed, *map_, bounds_, request_options);
+            publishFiri(firi);
+        } catch (const std::exception& error) {
+            RCLCPP_WARN(get_logger(), "FIRI: %s", error.what());
+        }
     }
     double length = 0;
     int turns = 0;
@@ -637,36 +606,30 @@ class DirectDemo final : public rclcpp::Node {
            << ",\"max_offset\":" << request_options.max_offset
            << ",\"local_range\":" << request_options.local_range
            << ",\"local_progress\":" << request_options.local_progress
-           << ",\"shape_mode\":\"" << shape_mode_ << '"'
-           << ",\"obstacle_model\":\"" << (shape_mode_=="h3"?"solid_voxels":"enclosing_spheres") << '"'
-           << ",\"firi_obstacle_model\":\"enclosing_spheres\""
-           << ",\"continuity\":" << (shape_mode_=="h3"?1:2)
-           << ",\"jet_updates\":" << result.jet_updates
-           << ",\"joint_steps\":" << result.joint_steps
-           << ",\"end_steps\":" << result.end_steps
-           << ",\"refreshed_spans\":" << result.refreshed_spans
-           << ",\"budget_skips\":" << result.budget_skips
-           << ",\"coarse_start_used\":" << (result.coarse_start_used ? "true" : "false")
-           << ",\"shared_obstacle_spans\":" << result.shared_obstacle_spans
-           << ",\"area_selected_spans\":" << result.area_selected_spans
-           << ",\"intermediate_radius_used\":" << (result.intermediate_radius_used ? "true" : "false")
-           << ",\"core_smoothed\":" << (result.core_smoothed ? "true" : "false")
+           << ",\"shape_mode\":\"h3\",\"obstacle_model\":\"solid_voxels\""
+           << ",\"firi_obstacle_model\":\"enclosing_spheres\",\"continuity\":1"
+           << ",\"jet_updates\":" << result.metrics.jet_updates
+           << ",\"joint_steps\":" << result.metrics.joint_steps
+           << ",\"end_steps\":" << result.metrics.end_steps
+           << ",\"refreshed_spans\":" << result.metrics.refreshed_spans
+           << ",\"coarse_start_used\":" << (result.metrics.coarse_start_used ? "true" : "false")
+           << ",\"shared_obstacle_spans\":" << result.metrics.shared_obstacle_spans
+           << ",\"area_selected_spans\":" << result.metrics.area_selected_spans
+           << ",\"intermediate_radius_used\":" << (result.metrics.intermediate_radius_used ? "true" : "false")
+           << ",\"core_smoothed\":" << (result.metrics.core_smoothed ? "true" : "false")
            << ",\"search_timeout\":" << search_timeout_
            << ",\"search_range\":" << search_range_
            << ",\"corridor_budget_ms\":" << options_.budget_ms
            << ",\"obstacles\":" << map_->obstacles().size()
            << ",\"map_build_ms\":" << map_ms_ << ",\"search_ms\":" << search_ms
            << ",\"corridor_ms\":" << result.metrics.total_ms
-           << ",\"firi_ms\":" << firi_ms << ",\"firi_ready\":" << (!stored_firi_.polys.empty()?"true":"false")
+           << ",\"firi_ms\":" << firi.milliseconds << ",\"firi_ready\":" << (!firi.polys.empty()?"true":"false")
            << ",\"render_export_ms\":" << render_ms
            << ",\"total_ms\":" << total_ms << ",\"seed_points\":" << seed.size()
            << ",\"seed_length\":" << length << ",\"turns_over_30deg\":" << turns
            << ",\"height_span\":" << (seed.empty() ? 0 : highz - lowz)
-           << ",\"representation\":\"" << (shape_mode_=="h3"?"hermite_cubic_v3":"native_cubic_v3") << '"'
-           << ",\"visualization_adapter_ms\":" << adapter_ms
-           << ",\"trajectory_optimization\":false,\"c3_stage_profiled\":false"
+           << ",\"representation\":\"hermite_cubic_v3\",\"trajectory_optimization\":false"
            << ",\"nodes\":" << result.metrics.controls
-           << ",\"regularity_repairs\":" << result.metrics.solver.regularity_repairs
            << ",\"controls\":" << result.metrics.controls
            << ",\"constraints\":" << result.metrics.constraints
            << ",\"refinements\":" << result.metrics.refinements
@@ -680,7 +643,7 @@ class DirectDemo final : public rclcpp::Node {
     metrics.data = metric.str();
     metrics_pub_->publish(metrics);
     std::ostringstream label;
-    label << outcome << " [" << shape_mode_ << "] request=" << id << "\nSearch " << std::fixed
+    label << outcome << " [h3] request=" << id << "\nSearch " << std::fixed
           << std::setprecision(1) << search_ms << " ms; corridor "
           << result.metrics.total_ms << " ms; total " << total_ms << " ms";
     if (result)
@@ -688,86 +651,29 @@ class DirectDemo final : public rclcpp::Node {
     else
       label << "\n" << result.message;
     status(label.str());
-    comparisonState(result?"READY":"UNAVAILABLE");
+    comparisonState(result && !firi.polys.empty() ? "READY" : "UNAVAILABLE");
   }
   void comparisonState(const char* state) {
-    std_msgs::msg::String msg;std::ostringstream out;
-    out<<"{\"state\":\""<<state<<"\",\"request\":"<<request_
-       <<",\"shape_mode\":\""<<shape_mode_<<"\",\"optimization_available\":"<<(shape_mode_=="c3"?"true":"false")
-       <<",\"busy\":"<<(job_.valid()?"true":"false")<<",\"ready\":"<<(ready_?"true":"false")<<"}";
-    msg.data=out.str();comparison_pub_->publish(msg);
+    std_msgs::msg::String msg;
+    msg.data = std::string("{\"state\":\"") + state + "\",\"request\":" +
+               std::to_string(request_) + ",\"shape_mode\":\"h3\"}";
+    comparison_pub_->publish(msg);
   }
-  void publishFiri() {
+  void publishFiri(const demo_comparison::FiriCorridor& firi) {
     Markers markers;
     auto mesh=baseMarker("firi_surface",0,Marker::TRIANGLE_LIST);
     mesh.scale.x=mesh.scale.y=mesh.scale.z=1;
     mesh.color.r=.08;mesh.color.g=.48;mesh.color.b=.9;mesh.color.a=.10;
-    for(const auto& p:stored_firi_.triangles)mesh.points.push_back(point(p));
+    for(const auto& p:firi.triangles)mesh.points.push_back(point(p));
     mesh.colors.assign(mesh.points.size(),mesh.color);markers.markers.push_back(std::move(mesh));
     auto edges=baseMarker("firi_edges",1,Marker::LINE_LIST);edges.scale.x=.018;
     edges.color.r=.08;edges.color.g=.38;edges.color.b=.78;edges.color.a=.65;
-    for(const auto& p:stored_firi_.edges)edges.points.push_back(point(p));
+    for(const auto& p:firi.edges)edges.points.push_back(point(p));
     markers.markers.push_back(std::move(edges));firi_pub_->publish(markers);
   }
-  void startOptimization() {
-    if(!ready_||job_.valid())return;
-    cancel_=std::make_shared<std::atomic_bool>(false);job_epoch_=epoch_;
-    Markers clear;clear.markers.resize(1);clear.markers.front().action=Marker::DELETEALL;
-    c3_trajectory_pub_->publish(clear);firi_trajectory_pub_->publish(clear);
-    auto seed=stored_seed_;auto corridor=stored_corridor_;
-    demo_comparison::FiriCorridor firi;firi.polys=stored_firi_.polys;
-    auto map=map_;auto bounds=bounds_;double pad=options_.robot_radius+options_.safety_margin;
-    auto cancel=cancel_;
-    job_=std::async(std::launch::async,[seed=std::move(seed),corridor=std::move(corridor),firi=std::move(firi),map,bounds,pad,cancel]{
-      return demo_comparison::optimize(seed,corridor,firi,*map,bounds,pad,cancel);
-    });
-    comparisonState("RUNNING");
-  }
-  void publishTrajectory(const demo_comparison::Trajectory& trajectory,bool c3) {
-    Markers out;auto line=baseMarker(c3?"c3_trajectory":"firi_trajectory",0,Marker::LINE_STRIP);
-    line.scale.x=.10;line.color.a=1;
-    line.color.r=c3?.80:.02;line.color.g=c3?.06:.25;line.color.b=c3?.25:.68;
-    for(const auto& p:trajectory.points)line.points.push_back(point(p));
-    out.markers.push_back(std::move(line));
-    (c3?c3_trajectory_pub_:firi_trajectory_pub_)->publish(out);
-  }
-  void finishOptimization() {
-    if(!job_.valid()||job_.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
-    try {
-      auto result=job_.get();
-      if(job_epoch_!=epoch_){comparisonState(ready_?"READY":"EMPTY");return;}
-      publishTrajectory(result.firi,false);publishTrajectory(result.c3,true);
-      auto record=[](const demo_comparison::Trajectory& t) {
-        std::ostringstream s;s<<std::setprecision(12)<<"{\"optimize_ms\":"<<t.optimize_ms
-          <<",\"duration\":"<<t.duration<<",\"length\":"<<t.length<<",\"jerk\":"<<t.jerk
-          <<",\"status\":"<<t.status<<",\"iterations\":"<<t.iterations
-          <<",\"max_violation\":"<<t.max_violation<<",\"penetration\":"<<t.penetration
-          <<",\"sampled_feasible\":"<<(t.feasible?"true":"false")<<"}";return s.str();
-      };
-      std_msgs::msg::String msg;msg.data="{\"state\":\"DONE\",\"ready\":true,\"busy\":false,\"request\":"+std::to_string(request_)+
-          ",\"firi\":"+record(result.firi)+",\"c3\":"+record(result.c3)+"}";
-      comparison_pub_->publish(msg);
-      std::ofstream(stored_dir_/"trajectory_comparison.json")<<msg.data<<'\n';
-      writePoints(stored_dir_/"firi_trajectory.xyz",result.firi.points);
-      writePoints(stored_dir_/"c3_trajectory.xyz",result.c3.points);
-    } catch(const std::exception& e) {
-      RCLCPP_ERROR(get_logger(),"trajectory comparison: %s",e.what());
-      comparisonState(job_epoch_==epoch_?"ERROR":(ready_?"READY":"EMPTY"));
-    }
-  }
-  bool ready_=false;
-  unsigned long epoch_=0,job_epoch_=0;
-  std::vector<Vec3> stored_seed_;
-  sc::Corridor stored_corridor_;
-  demo_comparison::FiriCorridor stored_firi_;
-  fs::path stored_dir_;
-  std::shared_ptr<std::atomic_bool> cancel_;
-  std::future<demo_comparison::Comparison> job_;
-  rclcpp::TimerBase::SharedPtr completion_timer_;
-  rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr optimize_sub_;
-  rclcpp::Publisher<Markers>::SharedPtr firi_pub_,c3_trajectory_pub_,firi_trajectory_pub_;
+  rclcpp::Publisher<Markers>::SharedPtr firi_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr comparison_pub_;
-  std::string frame_, height_mode_, shape_mode_;
+  std::string frame_, height_mode_;
   double resolution_, height_, reference_clearance_, search_timeout_,
       search_range_, map_ms_ = 0;
   Bounds bounds_;

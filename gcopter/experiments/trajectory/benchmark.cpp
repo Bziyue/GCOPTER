@@ -11,7 +11,8 @@ int main(int argc,char**argv) {try {
   auto seed=read(argv[1]),points=read(argv[2]);
   Bounds bounds{Vec3(std::stod(argv[4]),std::stod(argv[5]),std::stod(argv[6])),
                 Vec3(std::stod(argv[7]),std::stod(argv[8]),std::stod(argv[9]))};
-  double radius=std::sqrt(3)*std::stod(argv[10])/2, spacing=std::stod(argv[12]),weight=std::stod(argv[13]);
+  const double resolution = std::stod(argv[10]);
+  double radius=std::sqrt(3)*resolution/2, spacing=std::stod(argv[12]),weight=std::stod(argv[13]);
   int repeats=std::stoi(argv[11]),steps=std::stoi(argv[14]); bool check=std::stoi(argv[15]);int max_iterations=std::stoi(argv[16]);
   std::string constraint=argv[17];int depth=std::stoi(argv[18]);
   if((constraint!="bezier"&&constraint!="sampled"&&constraint!="bezier-controls")||depth<0||depth>5)throw std::runtime_error("invalid constraint mode or depth (0..5)");
@@ -21,8 +22,9 @@ int main(int argc,char**argv) {try {
     throw std::runtime_error("invalid benchmark inputs");
   for(size_t i=1;i<seed.size();++i)if((seed[i]-seed[i-1]).norm()<1e-10)throw std::runtime_error("duplicate seed point");
   std::filesystem::path dir=argv[3];std::filesystem::create_directories(dir);
-  std::vector<Sphere> spheres;for(auto p:points)spheres.push_back({p,radius});
-  auto clock=Clock::now();ObstacleIndex index(std::move(spheres));double index_ms=ms(clock);
+  auto clock = Clock::now();
+  const auto index = ObstacleIndex::fromOccupiedVoxels(points, resolution);
+  const double index_ms = ms(clock);
   Options options;options.control_spacing=.4;options.min_radius=.03;options.budget_ms=10000;
   options.robot_radius=.2;options.safety_margin=.05;options.local_range=3;options.local_progress=7;
   double diagonal=0;for(auto b:expansionBoxes(seed,bounds,3,.252))diagonal=std::max(diagonal,(b.bounds.upper-b.bounds.lower).norm());
@@ -30,17 +32,16 @@ int main(int argc,char**argv) {try {
   auto direct=SweepCorridor::Generator(options).generate(seed,index,bounds);
   if(!direct)throw std::runtime_error(direct.message);
   if(!SweepCorridor::certify(direct.corridor,direct.support_planes).safe())throw std::runtime_error("certificate failed");
-  const bool c3_only=std::getenv("SWEEP_C3_ONLY")!=nullptr;
-  FiriResult firi;int disconnected=0,empty_polys=0;double seed_outside=0;
-  if(!c3_only) {
-    firi=generateFiri(seed,points,bounds,radius,.25,true,3);
+  const auto firi = generateFiri(seed, points, bounds, radius, .25, 3);
+  int disconnected = 0, empty_polys = 0;
+  double seed_outside = 0;
+  {
     Vec3 interior,grad_seed;
     for(const auto& h:firi.polys)if(!geo_utils::findInterior(h,interior))++empty_polys;
     for(size_t i=1;i<firi.polys.size();++i)if(!geo_utils::overlap(firi.polys[i-1],firi.polys[i]))++disconnected;
     for(size_t i=1;i<seed.size();++i)for(int k=0;k<=100;++k)
       seed_outside=std::max(seed_outside,polyDistance(firi.polys,seed[i-1]+(seed[i]-seed[i-1])*(k/100.),grad_seed));
   }
-  const int method_count=c3_only?1:2;
   std::vector<double> arc{0};for(size_t i=1;i<seed.size();++i)arc.push_back(arc.back()+(seed[i]-seed[i-1]).norm());
   const int pieces=std::max(2,int(std::ceil(arc.back()/spacing)));
   Opt::Problem problem;problem.waypoints.resize(pieces+1,3);
@@ -56,11 +57,11 @@ int main(int argc,char**argv) {try {
   Eigen::VectorXd limits(5),weights(5);limits<<4,2.1,1.05,2,12;weights<<0,1e4,1e4,1e4,1e5;
   std::ofstream out(dir/"runs.jsonl");out<<std::setprecision(12);
   std::string expected_hash;
-  for(int rep=-1;rep<repeats;++rep) for(int order=0;order<method_count;++order) {
-    const bool ellipse=method_count==1||(rep+order+2)%2;
-    std::string name=ellipse?"C3":"firi";
+  for(int rep=-1;rep<repeats;++rep) for(int order=0;order<2;++order) {
+    const bool ellipse = (rep + order + 2) % 2;
+    const std::string name = ellipse ? "H3" : "firi";
     auto audit=[&](const Vec3& p,double u){return tubeValue(direct.corridor,p,u);};
-    const std::string query_mode="cubic-first",geometry_mode="native-cubic";
+    const std::string query_mode="cubic-first",geometry_mode="h3";
     const double generation_ms=ellipse?direct.metrics.total_ms:firi.total_ms;
     clock=Clock::now();Run run;SplineTrajectory::OptimizerOptions config;config.energy_weight=1;config.integration_steps=steps;
     if(!run.optimizer.prepare(problem,config))throw std::runtime_error("prepare failed");
@@ -132,7 +133,8 @@ int main(int argc,char**argv) {try {
           max_corridor=std::max(max_corridor,tube.radial);
         } else max_corridor=std::max(max_corridor,polyDistance(firi.polys,p,grad));
         index.query(p-Vec3::Constant(.25),p+Vec3::Constant(.25),near);
-        for(int id:near)penetration=std::max(penetration,radius+.25-(p-index.obstacles()[id].center).norm());
+        for (int id : near)
+            penetration = std::max(penetration, .25 - index.pointDistance(id, p));
         penetration=std::max({penetration,(bounds.lower.array()+.25-p.array()).maxCoeff(),(p.array()-bounds.upper.array()+.25).maxCoeff()});
         if(csv)csv<<t<<','<<p.x()<<','<<p.y()<<','<<p.z()<<','<<v.x()<<','<<v.y()<<','<<v.z()<<','<<a.x()<<','<<a.y()<<','<<a.z()<<'\n';
       }t0+=T;

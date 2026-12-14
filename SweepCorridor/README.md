@@ -1,142 +1,83 @@
-# SweepCorridor
+# SweepCorridor：H3 三次 Hermite 走廊
 
-A C++17 / Eigen header-only library for continuously certified affine-disc
-sweep corridors:
+`SweepCorridor` 是仅依赖 Eigen 3.3+ 的 C++17 头文件库。`Generator` 根据无碰撞的种子折线、障碍索引和世界边界生成分段三次的椭圆扫掠走廊，不需要先生成多面体。输出是几何域，不是带时间和动力学约束的轨迹。
 
-`F(u,z) = c(u) + M(u) z`, with `||z||₂ <= 1`.
+## 构建与安装
 
-`Generator` directly builds native cubic C² B-spline corridors. The public
-`Corridor`, `Query` and `InverseQuery` types are specialized for cubic geometry.
-The former H5 implementation and comparisons are preserved on branch
-`archive/h5-sweep-corridor` at commit `bd6d81f`.
+从仓库根目录执行：
 
-Generation uses six variables per control: a three-dimensional center
-displacement and a symmetric positive-definite 2x2 section shape. Centers at
-both ends are free. The original start and goal remain inside the sweep; they
-are no longer necessarily `section(0).center` and `section(1).center`.
-No extra seed points or prescribed endpoint extension lengths are added.
+```sh
+cmake -S SweepCorridor -B build/sweep -DCMAKE_BUILD_TYPE=Release \
+    -DBUILD_TESTING=ON -DCMAKE_INSTALL_PREFIX="$PWD/install/sweep"
+cmake --build build/sweep -j3
+ctest --test-dir build/sweep --output-on-failure
+cmake --install build/sweep
+```
 
-The objective combines negative log swept volume, log-area and longitudinal
-spacing regularization, and center/shape smoothness. Endpoint inclusion is differentiated through a local
-section-plane root. The sparse solve keeps a half-bandwidth of 23 and handles the
-volume curvature's rank-one term without a dense Hessian. Fixed separation
-planes define convex support subproblems; the full volume/inclusion problem is
-nonlinear. Every accepted step retains the continuous Jacobian certificate.
+测试包括 H3 求解、体积与自适应膨胀、跨翻译单元链接、查询导数、示例和独立安装包消费。外部项目配置时将安装前缀加入 `CMAKE_PREFIX_PATH`，再链接导出的目标：
 
-## Use
+```cmake
+find_package(SweepCorridor REQUIRED)
+target_link_libraries(my_target PRIVATE SweepCorridor::SweepCorridor)
+```
+
+## 生成与查询
+
+完整可运行示例见 [examples/basic.cpp](examples/basic.cpp)。长度单位为米，时间预算单位为毫秒。障碍索引可复用，障碍和种子必须位于同一坐标系。
 
 ```cpp
-#include <SweepCorridor.hpp>
+#include <SweepCorridor/InverseQuery.hpp>
+
 namespace sc = SweepCorridor;
+const auto map = sc::ObstacleIndex::fromOccupiedVoxels({{0, 2, 0}}, 0.25);
+const sc::Bounds bounds{{-10, -10, -10}, {10, 10, 10}};
+const std::vector<sc::Vec3> seed{{-3, 0, 0}, {0, 0.5, 0}, {3, 1, 0}};
 sc::Options options;
-sc::ObstacleIndex map(obstacles); // Owned immutable sphere BVH; reusable.
-auto result = sc::Generator(options).generate(seed, map, bounds);
-if (result) {
+options.profile = true;
+const auto result = sc::Generator(options).generate(seed, map, bounds);
+if (result && sc::certify(result.corridor, result.support_planes).safe()) {
     sc::Query query(result.corridor);
-    auto section = query.section(0.5);
-    auto first = query.evaluateFirst(0.5, position); // Value and gradient only.
-    auto differential = query.evaluate(0.5, position); // Includes Hessian.
+    const auto point = query.section(0.5).point({0.2, 0.3});
+    const auto constraint = query.evaluate(0.5, point);
+    sc::InverseQuery inverse(result.corridor);
+    const auto location = inverse(point, 0.5);
 }
 ```
 
-There are no degree switches or runtime algorithm presets. Geometry, safety margins, resource limits and optional stage profiling
-are configurable; optimizer constants and continuous safety checks are fixed.
+- `ObstacleIndex::fromOccupiedVoxels(centers, resolution)` 表示轴对齐的实心立方体。`obstacles()` 暴露的是用于粗筛的外接球；精确距离和支撑范围分别用 `pointDistance` 和 `supportExtent` 查询。
+- `ObstacleIndex::fromPoints(points)` 表示零半径采样点，不自动填充体素。`ObstacleIndex(std::vector<Sphere>)` 支持逐球给定中心和半径。不要预先重复加入 `robot_radius` 和 `safety_margin`。
+- `Options` 控制节点间距、半径、中心偏移、局部范围、证书裕量与时间预算。失败时先检查 `statusName(result.status)` 和 `result.message`，不要查询空走廊。
+- `result.metrics` 提供总耗时、控制节点与约束数、迭代与细化次数，以及 `jet_updates`、`joint_steps`、`end_steps`、`refreshed_spans`、`shared_obstacle_spans`、`area_selected_spans`、`coarse_start_used`、`intermediate_radius_used` 和 `core_smoothed`。`profile` 开启求解器分阶段计时。
 
-`Corridor` owns knots and four Bézier controls per span. Each control is nine
-scalars: center followed by the column-major 3x2 shape matrix. `section()` returns
-center and shape plus their first and second derivatives in normalized u.
-`Query` precomputes power coefficients and uses Horner evaluation with a span
-cursor; it owns its cache and can outlive the source corridor. Each evaluation
-thread uses its own Query. Corridor itself is immutable and shareable.
+`Corridor` 保存归一化节点及每段四个 Bézier 控制圆盘。截面为 `center(u) + shape(u) * v`，其中 `0 ≤ u ≤ 1`、`‖v‖ ≤ 1`。相邻段共享节点值和一阶导数，保证 C¹；二阶导数可跳变，内部节点取右段，末端取左段。起终点是包含约束，不要求与端面中心重合。
 
-`evaluate(u,x)` returns `q = ||M⁺(x-c)||² - 1`, gradient in `[u,x,y,z]`, Hessian
-and signed section-plane residual. Membership in that section requires both
-`q <= 0` and zero plane residual. This is not a signed distance function or a
-global inverse parameterization. For distant overlapping spans, u is not
-necessarily unique. Query inputs must be finite, u in [0,1], and the corridor
-nonempty; generation and map construction validate external data once.
+`Corridor::section` 和 `evaluate` 可直接查询。重复查询可用 `Query` 的预计算系数或 `first`、`evaluateFirst`。`evaluate` 的梯度和 Hessian 按 `[u, x, y, z]` 排列。判断点是否属于指定截面，须同时检查径向值 `value ≤ 0` 和平面残差 `plane_residual` 接近零。`InverseQuery(point, hint)` 按进度提示选取局部根，要检查 `valid` 和端面残差；它不求全局最近点。每个线程应单独持有查询缓存。
 
-For trajectory optimization, include `<SweepCorridor/InverseQuery.hpp>`:
+`certify` 对导出几何和给定支撑平面复核连续支撑约束与全截面 Jacobian。它不重建原始障碍覆盖，也不证明全局无自交。生成器内部还会按种子长度检查行进裕量。
 
-```cpp
-sc::InverseQuery inverse(result.corridor);
-auto residual = inverse(position, progress_hint);
-// residual.radial, residual.plane: residuals in metres
-// residual.grad_radial, residual.grad_plane: world-position gradients
+## 基准与冻结回归
+
+离线目标另需 OpenSSL Crypto、Boost Sobol 头文件和仓库内的 `gcopter/tools/corridor_volume.hpp`。这些依赖不进入安装包。启用基准后，从仓库根目录运行：
+
+```sh
+cmake -S SweepCorridor -B build/sweep -DSWEEP_BUILD_BENCHMARKS=ON
+cmake --build build/sweep -j3 --target h3_benchmark h3_measure
+python3 SweepCorridor/benchmarks/run_regression.py --benchmark build/sweep/h3_benchmark
 ```
 
-`InverseQuery` uses cubic first-order evaluation.
-It solves the section-plane equation from the supplied hint and differentiates
-through the root. Outside the ellipse it returns a radial violation; inside it
-returns zero. At endpoint extensions it retains the signed cap-plane residual.
-`valid` reports whether a root or endpoint was obtained. This is a local inverse,
-not a global nearest-point search across overlapping corridor sections.
+脚本只读 `docs/validation/h3_volume/inputs.json` 和同名 `.tar.gz`，核验输入摘要后解包到 `.scratch/h3_regression/inputs/`。逐例结果写入 `results.jsonl` 和 `case_NN/`。每例核对 `docs/validation/h3_core/paired.csv` 的 `after_status`，并对成功样本重算 `corridor.csv` 的 SHA256，与 `after_sha256` 逐字节对照。预期 71 例中仅 65 为 `INITIALIZATION_FAILED`，其余 70 例均须通过独立原始体素八角点审计及摘要核验，否则脚本返回非零。
 
-Exact-key bounded caches reuse section geometry, Gram inverses, dual maps and
-complete answers. Cache collisions evict entries without changing root selection;
-roots are never warm-started from previous queries. The query owns its polynomial
-coefficients and caches; use one instance per thread. `reset()` clears the caches.
-The kernel contains no clocks or profiling counters. `first(u)` and
-`evaluateFirst(u,x)` skip second derivatives and Hessian work entirely.
+单例格式（种子和地图均为每行三个空格分隔的 XYZ 坐标）：
 
-Build a point map with `ObstacleIndex::fromPoints(points)`, a solid axis-aligned
-voxel map with `ObstacleIndex::fromOccupiedVoxels(centers, resolution)`, or a
-sphere map with `ObstacleIndex(std::vector<Sphere>{...})`. Point samples have
-zero extent. H3 uses exact voxel support and distance. To model a voxel of edge
-`a` as a sphere, pass its circumsphere of radius `sqrt(3)*a/2`. Supply the
-physical obstacle geometry once. The generator reserves `robot_radius` plus
-`safety_margin` around obstacles and inside world bounds. Successful generation includes continuous
-support and full-section Jacobian certification. An unsuccessful result has no
-usable corridor. `certify()` is an explicit certificate recheck, outside normal
-generation timing. Local Jacobian positivity does not imply global injectivity.
-
-## Integration
-
-Only Eigen >= 3.3 is required. No ROS, GCOPTER, OMPL, Boost, filesystem, environment
-variables or trajectory optimizer are needed by the headers.
-
-Copy `include/` and add it and Eigen to your include paths, or use:
-
-```cmake
-add_subdirectory(path/to/SweepCorridor)
-target_link_libraries(your_target PRIVATE SweepCorridor::SweepCorridor)
+```text
+h3_benchmark seed.xyz map.xyz output xmin ymin zmin xmax ymax zmax [--mode voxels|points|spheres] [--resolution 0.25]
+h3_measure baseline.csv candidate.csv seed.xyz samples
 ```
 
-Installation supports `find_package(SweepCorridor REQUIRED)` with the same target.
-GCOPTER links directly to this library; no forwarding package is required.
+`voxels` 为默认实体体素模式；`points` 使用采样点；`spheres` 使用同一体素边长对应的外接球。单例标准输出为一行 JSON，含状态和生成耗时。成功时还给出 C¹ 误差、Jacobian 相对下界、核心与总扫掠体积、独立审计结果和完整几何摘要。`corridor.csv` 为完整走廊，`core.csv` 为两锚点间的几何。扫掠积分可能重复计算重叠区域；`h3_measure` 用配对采样估计几何并集体积差，并单列未决数。
 
-## Build and test
+## ROS 2 演示
 
-```bash
-cmake -S SweepCorridor -B build/sweep -DCMAKE_BUILD_TYPE=Release
-cmake --build build/sweep -j1
-ctest --test-dir build/sweep --output-on-failure -j1
-cmake --install build/sweep --prefix /your/prefix
-```
+在已构建并加载 `gcopter`、`mockamap` 和 SweepCorridor 的工作区运行 `gcopter/tools/run_direct_demo.sh scene:=perlin` 或 `scene:=maze`。在 RViz2 中用 **2D Goal Pose** 依次选起点、终点，面板可分别开关 H3 和 FIRI 图层。H3 固定使用 `solid_voxels`；FIRI 使用同一地图中心与种子，按体素外接球侵蚀。`python3 gcopter/tests/h3_demo_smoke.py` 可无界面检查两种场景和重置。
 
-Tests cover generation, continuous certificates, identical query interfaces,
-Horner derivatives, constraint gradients/Hessians and multiple translation units.
-The `tests/consumer` project tests consumption of an installed package. Frozen
-input benchmarks are opt-in via `SWEEP_BUILD_BENCHMARKS=ON`; their file and report
-I/O lives outside the library headers.
-
-The implementation separates geometry/certificates from the C3 banded solver. `detail/` is private implementation, not a supported
-configuration or extension API. Historical projection, Minkowski, jet-fitting
-and tuning experiments remain available in GCOPTER commit `92da988` and archived
-reports, not in this portable package.
-
-## Standalone tools and RViz2
-
-Enable `SWEEP_BUILD_TOOLS` for `sweep_cli` and `sweep_synthetic`, or
-`SWEEP_BUILD_BENCHMARKS` for the frozen-input benchmark. These are off by default.
-
-Build the ROS host serially (source your ROS installation first):
-
-```bash
-MAKEFLAGS=-j1 CMAKE_BUILD_PARALLEL_LEVEL=1 prlimit --as=4294967296 -- colcon build --cmake-clean-cache --executor sequential --packages-select SweepCorridor gcopter mockamap --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
-gcopter/tools/run_direct_demo.sh scene:=perlin
-gcopter/tools/run_direct_demo.sh scene:=maze search_timeout:=3.0
-```
-
-The demo retains map generation, path search and RViz2 start/goal picking.
-The former standalone map/path subscriber node has been removed.
+在 `gcopter` 配置时指定 `-DGCOPTER_BUILD_CORRIDOR_BENCHMARK=ON` 还可构建 `h3_firi_overlap`，对导出的走廊做同输入 FIRI 重叠测量。

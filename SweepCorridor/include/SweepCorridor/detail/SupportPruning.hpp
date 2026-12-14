@@ -1,13 +1,13 @@
 #pragma once
 // SPDX-License-Identifier: MIT
-#include "CubicOptimizer.hpp"
+#include "SupportPrimitives.hpp"
 #include <Eigen/Eigenvalues>
 #include <algorithm>
 
 namespace SweepCorridor::internal::cubic {
-template<bool AffineShapeOffset>
-inline void pruneProjectedSupportsImpl(CubicProblem::Group& group,const Eigen::VectorXd& x,
-                            double max_offset,double max_radius,std::vector<CubicProblem::Group::Proof>* proofs) {
+/** 用保留平面证明冗余；导数引入的固定形状偏置必须计入可达范围。 */
+inline void pruneProjectedSupports(SupportGroup& group,const Eigen::VectorXd& x,
+                                   double max_offset,double max_radius) {
   struct Point {Eigen::Vector2d projected;Vec3 world;int id;};
   if(group.supports.size()<4)return;
   Eigen::Matrix3d gram=Eigen::Matrix3d::Zero();
@@ -23,7 +23,7 @@ inline void pruneProjectedSupportsImpl(CubicProblem::Group& group,const Eigen::V
     // established once per group, never inside a Newton iteration.
     if(gap<=0)return;
     const Vec3 q=p.normal/gap;
-    points.push_back({basis.transpose()*q,q,p.original_id});
+    points.push_back({basis.transpose()*q,q,static_cast<int>(points.size())});
   }
   const auto original=points;
   points.push_back({Eigen::Vector2d::Zero(),Vec3::Zero(),-1});
@@ -59,10 +59,7 @@ inline void pruneProjectedSupportsImpl(CubicProblem::Group& group,const Eigen::V
       const double right=cross(a.projected,p.projected)/determinant;
       if(!(left>=0&&right>=0&&left+right<=1))continue;
       const Vec3 residual=p.world-left*a.world-right*b.world;
-      double reach=0;
-      // Hermite derivative offsets can contribute a fixed shape matrix.
-      // Native B-spline rows have no such term; compile it out on that path.
-      if constexpr(AffineShapeOffset)reach=(shape(group.reference).transpose()*residual).norm();
+      double reach=(shape(group.reference).transpose()*residual).norm();
       for(int k=0;k<group.count;++k) {
         const Eigen::Vector2d v=group.maps[k].transpose()*residual;
         const double norm=v.norm();
@@ -74,15 +71,10 @@ inline void pruneProjectedSupportsImpl(CubicProblem::Group& group,const Eigen::V
       // Only hull vertices are witnesses, so simultaneous deletions cannot
       // depend on one another. A poor projection simply keeps more rows.
       if(upper<1-guard) {
-        auto& support=group.supports[p.id];support.redundant=true;
-        if(proofs)proofs->push_back({p.id,a.id,b.id,left,right,upper});
+        group.supports[p.id].redundant=true;
         break;
       }
     }
   }
-}
-inline void pruneProjectedSupports(CubicProblem::Group& group,const Eigen::VectorXd& x,
-    double max_offset,double max_radius,std::vector<CubicProblem::Group::Proof>* proofs) {
-  pruneProjectedSupportsImpl<false>(group,x,max_offset,max_radius,proofs);
 }
 }

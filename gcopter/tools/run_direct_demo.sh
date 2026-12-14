@@ -2,6 +2,14 @@
 # Run from any directory; use the checkout's installed packages.
 set -eo pipefail
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+for argument in "$@"; do
+  case "$argument" in
+    corridor:=*|shape_mode:=*)
+      echo 'The demo always uses H3 solid voxels. Remove the corridor selector.' >&2
+      exit 2
+      ;;
+  esac
+done
 if ! command -v ros2 >/dev/null 2>&1; then
   ros_setups=(/opt/ros/*/setup.bash)
   if [[ ${#ros_setups[@]} != 1 || ! -f "${ros_setups[0]}" ]]; then
@@ -11,7 +19,7 @@ if ! command -v ros2 >/dev/null 2>&1; then
   source "${ros_setups[0]}"
 fi
 if [[ ! -f "$repo_root/install/setup.bash" ]]; then
-  echo 'Build gcopter and mockamap with colcon first; see docs/原始地图交互验证.md.' >&2
+  echo 'Build gcopter and mockamap with colcon first; see SweepCorridor/README.md.' >&2
   exit 1
 fi
 source "$repo_root/install/setup.bash"

@@ -1,6 +1,21 @@
 #include <SweepCorridor/InverseQuery.hpp>
 #include <cassert>
 namespace sc=SweepCorridor;
+/** H3 在节点只保证 C¹；二阶差分须与 section() 选取同一片段。 */
+Eigen::Vector4d parameterHessian(const sc::Corridor& corridor, double param,
+                                 const sc::Vec3& point, double step) {
+    const auto& knots = corridor.knots();
+    const auto right = std::upper_bound(knots.begin(), knots.end(), param);
+    if (param - step >= *std::prev(right) && param + step < *right)
+        return (corridor.evaluate(param + step, point).gradient -
+                corridor.evaluate(param - step, point).gradient) / (2 * step);
+
+    const double delta = param + step >= *right ? -step : step;
+    return (-3 * corridor.evaluate(param, point).gradient +
+             4 * corridor.evaluate(param + delta, point).gradient -
+             corridor.evaluate(param + 2 * delta, point).gradient) / (2 * delta);
+}
+
 void check(const sc::Corridor& c){
  sc::Query query(c); sc::InverseQuery inverse(c);
  for(int j=1;j<39;++j){const double u=j/40.;const auto s=c.section(u),q=query.section(u);
@@ -40,7 +55,8 @@ void check(const sc::Corridor& c){
   for(int k=0;k<4;++k){double a=u,b=u;sc::Vec3 p=x,m=x;if(k==0){a+=h;b-=h;}else {p[k-1]+=h;m[k-1]-=h;}
    const auto plus=c.evaluate(a,p),minus=c.evaluate(b,m);
    const double g=(plus.value-minus.value)/(2*h);assert(std::abs(g-d.gradient[k])<2e-5*(1+std::abs(g)));
-   const Eigen::Vector4d hv=(plus.gradient-minus.gradient)/(2*h);assert((hv-d.hessian.col(k)).norm()<5e-4*(1+hv.norm()));
+   const Eigen::Vector4d hv=k==0?parameterHessian(c,u,x,h):Eigen::Vector4d((plus.gradient-minus.gradient)/(2*h));
+   assert((hv-d.hessian.col(k)).norm()<5e-4*(1+hv.norm()));
   }
  }
  // Endpoint caps retain a plane residual; cache eviction cannot alter results.

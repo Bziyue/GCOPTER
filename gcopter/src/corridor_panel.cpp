@@ -44,12 +44,9 @@ class CorridorPanel final : public rviz_common::Panel {
     auto* layout = new QVBoxLayout(content);
     layout->setContentsMargins(18, 20, 18, 18);
     layout->setSpacing(8);
-    kicker_ = label("GCOPTER  /  C3 · C²", 10, "#71839a");
-    layout->addWidget(kicker_);
-    title_ = label("走廊与轨迹对比", 20, "#172b43", true);
-    subtitle_ = label("同地图 · 同路径 · 同轨迹初值", 10, "#71839a");
-    layout->addWidget(title_);
-    layout->addWidget(subtitle_);
+    layout->addWidget(label("GCOPTER  /  H3 · C¹", 10, "#71839a"));
+    layout->addWidget(label("H3 走廊生成", 20, "#172b43", true));
+    layout->addWidget(label("同地图 · 同路径 · 与 FIRI 对比", 10, "#71839a"));
     phase_ = label("正在连接地图…", 12, "#287eac", true);
     phase_->setWordWrap(true);
     layout->addWidget(phase_);
@@ -60,8 +57,7 @@ class CorridorPanel final : public rviz_common::Panel {
     metrics->setContentsMargins(16, 16, 16, 16);
     metrics->setSpacing(10);
     auto* times=new QGridLayout;
-    corridor_name_=label("C3 走廊",10,"#b31f33");
-    times->addWidget(corridor_name_,0,0);
+    times->addWidget(label("H3 走廊", 10, "#b31f33"), 0, 0);
     times->addWidget(label("FIRI 走廊",10,"#126eaa"),0,1);
     duration_=label("—",21,"#b31f33",true);
     firi_duration_=label("—",21,"#126eaa",true);
@@ -82,21 +78,9 @@ class CorridorPanel final : public rviz_common::Panel {
     metrics->addLayout(detail);
     layout->addWidget(card);
 
-    optimize_button_=new QPushButton("优化两条轨迹");optimize_button_->setEnabled(false);
-    optimize_button_->setToolTip("两种走廊共用五次最小 jerk 轨迹、动力学约束和初值，仅位置约束不同");
-    layout->addWidget(optimize_button_);
-    connect(optimize_button_,&QPushButton::clicked,this,[this]{
-      optimize_button_->setEnabled(false);optimize_button_->setText("正在优化…");
-      optimize_->publish(std_msgs::msg::Empty());
-    });
-    firi_result_=label("FIRI / GCOPTER：等待优化",10,"#126eaa");
-    c3_result_=label("C3：等待优化",10,"#b31f55");
-    for(auto* result:{firi_result_,c3_result_}){result->setWordWrap(true);layout->addWidget(result);}
     layout->addWidget(label("显示图层", 11, "#71839a", true));
-    addLayer(layout, "C3 走廊", "Corridor surface", "#f03d40");
+    addLayer(layout, "H3 走廊", "Corridor surface", "#f03d40");
     addLayer(layout, "FIRI 凸多面体", "FIRI corridor", "#147acc");
-    addLayer(layout, "C3 轨迹", "C3 trajectory", "#cc0f40");
-    addLayer(layout, "FIRI / GCOPTER 轨迹", "FIRI trajectory", "#0640ad");
     addLayer(layout, "稀疏截面", "Cross sections", "#b31f33");
     addLayer(layout, "走廊中心线", "Centerline", "#8b192a");
     addLayer(layout, "搜索路径", "Seed path", "#d69535");
@@ -143,12 +127,6 @@ class CorridorPanel final : public rviz_common::Panel {
   void onInitialize() override {
     auto node = getDisplayContext()->getRosNodeAbstraction().lock()->get_raw_node();
     const auto qos = rclcpp::QoS(1).reliable().transient_local();
-    optimize_ = node->create_publisher<std_msgs::msg::Empty>("/direct_demo/optimize",1);
-    comparison_ = node->create_subscription<std_msgs::msg::String>("/direct_demo/comparison",qos,
-      [this](std_msgs::msg::String::ConstSharedPtr m){
-        const QByteArray data=QByteArray::fromStdString(m->data);
-        QMetaObject::invokeMethod(this,[this,data]{showComparison(data);},Qt::QueuedConnection);
-      });
     reset_ = node->create_publisher<std_msgs::msg::Empty>("/direct_demo/reset", 1);
     QTimer::singleShot(0, this, [this] {
       applyOpacity();auto* group=getDisplayContext()->getRootDisplayGroup();
@@ -250,48 +228,9 @@ class CorridorPanel final : public rviz_common::Panel {
       radius_->setText("—");
     }
   }
-  void showComparison(const QByteArray& data) {
-    auto m=QJsonDocument::fromJson(data).object();QString state=m["state"].toString();
-    if(m.contains("shape_mode")) {
-      const bool h3=m["shape_mode"].toString()=="h3";
-      kicker_->setText(h3?"GCOPTER  /  H3 · C¹":"GCOPTER  /  C3 · C²");
-      title_->setText(h3?"H3 走廊生成":"走廊与轨迹对比");
-      subtitle_->setText(h3?"同地图 · 同路径 · 与 FIRI 对比":"同地图 · 同路径 · 同轨迹初值");
-      corridor_name_->setText(h3?"H3 走廊":"C3 走廊");
-      optimize_button_->setVisible(!h3);
-      firi_result_->setVisible(!h3);c3_result_->setVisible(!h3);
-      for(const auto& layer:layers_) {
-        if(layer.first=="Corridor surface")layer.second->setText(h3?"H3 走廊":"C3 走廊");
-        if(layer.first=="C3 trajectory"||layer.first=="FIRI trajectory")
-          layer.second->parentWidget()->setVisible(!h3);
-      }
-    }
-    optimize_button_->setEnabled(m["ready"].toBool()&&!m["busy"].toBool());
-    optimize_button_->setText(m["busy"].toBool()?"正在优化…":"优化两条轨迹");
-    if(state=="DONE") {
-      auto show=[](QLabel* label,const QString& name,const QJsonObject& result) {
-        bool ok=result["sampled_feasible"].toBool();
-        label->setText(QString("%1：%2 ms · %3\n%4 m / %5 s · 越界 %6 mm")
-          .arg(name).arg(result["optimize_ms"].toDouble(),0,'f',1).arg(ok?"采样通过":"待检查")
-          .arg(result["length"].toDouble(),0,'f',1).arg(result["duration"].toDouble(),0,'f',1)
-          .arg(1000*result["max_violation"].toDouble(),0,'f',1));
-        label->setToolTip(QString("求解状态 %1；迭代 %2；jerk %3；障碍穿透 %4 mm")
-          .arg(result["status"].toInt()).arg(result["iterations"].toInt())
-          .arg(result["jerk"].toDouble()).arg(1000*result["penetration"].toDouble()));
-      };
-      show(firi_result_,"FIRI / GCOPTER",m["firi"].toObject());show(c3_result_,"C3",m["c3"].toObject());
-    } else {
-      QString text=state=="RUNNING"?"正在串行求解":state=="ERROR"?"优化失败，可重试":"等待优化";
-      firi_result_->setText("FIRI / GCOPTER："+text);c3_result_->setText("C3："+text);
-    }
-  }
   std::vector<std::pair<QString,QCheckBox*>> layers_;
-  QPushButton* optimize_button_;
-  QLabel *firi_duration_,*firi_result_,*c3_result_;
-  rclcpp::Publisher<std_msgs::msg::Empty>::SharedPtr optimize_;
-  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr comparison_;
+  QLabel* firi_duration_;
   QLabel *phase_, *duration_, *search_, *length_, *radius_, *opacity_value_;
-  QLabel *kicker_, *title_, *subtitle_, *corridor_name_;
   QSlider* transparency_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr status_, metrics_;
   rclcpp::Publisher<std_msgs::msg::Empty>::SharedPtr reset_;

@@ -4,7 +4,7 @@
 #include "ObstacleSeparation.hpp"
 #include "LazyObstacles.hpp"
 #include "Runtime.hpp"
-#include "CubicMetrics.hpp"
+#include "SolverMetrics.hpp"
 #include "Types.hpp"
 #include <memory>
 #include <chrono>

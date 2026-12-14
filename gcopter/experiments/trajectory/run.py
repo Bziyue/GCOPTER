@@ -72,6 +72,6 @@ for i, request in enumerate(json.loads(a.inputs.read_text())):
     manifest.append(record)
     print(f"case {i}: {record['returncode']}",flush=True)
     (a.output/'manifest.json').write_text(json.dumps(dict(parameters=dict(repeats=a.repeats,spacing=a.spacing,weight=a.weight,steps=a.steps,max_iterations=a.max_iterations,
-        constraint=a.constraint,bezier_depth=a.bezier_depth,tube_mode='cubic-first',profile=a.profile,shape_mode='c3',memory_mib=a.memory_mib,cpu_seconds=a.cpu_seconds,wall_seconds=a.wall_seconds,
+        constraint=a.constraint,bezier_depth=a.bezier_depth,tube_mode='cubic-first',profile=a.profile,shape_mode='h3',memory_mib=a.memory_mib,cpu_seconds=a.cpu_seconds,wall_seconds=a.wall_seconds,
         binary_sha256=sha(a.binary),platform=platform.platform(),processor=platform.processor()),cases=manifest),indent=2)+'\n')
 if any(r['returncode']!=0 for r in manifest): raise SystemExit(1)
