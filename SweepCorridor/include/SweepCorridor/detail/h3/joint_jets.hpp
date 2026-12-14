@@ -315,9 +315,9 @@ struct JointPatch {
             gradient->head<3>() += 2 * mu / gap * x.head<3>();
         }
         if (hessian) {
+            const Vec3 q = x.head<3>() / gap;
             hessian->topLeftCorner<3, 3>().diagonal().array() += 2 * mu / gap;
-            hessian->topLeftCorner<3, 3>().noalias() +=
-                4 * mu / (gap * gap) * x.head<3>() * x.head<3>().transpose();
+            hessian->topLeftCorner<3, 3>().noalias() += 4 * mu * q * q.transpose();
         }
 
         // 在世界通道装配每组障碍，再回传到联合变量。
@@ -665,9 +665,9 @@ struct JointSweep {
  * @param shared 与当前网格对应的完整支撑组，含未剪枝行。
  * @param selected_nodes 可选的逐节点选择掩码，空指针表示全选。
  * @param[in,out] feedback 联合扫描的节点收益、压力与折算体积反馈。
- * @return 无返回值；锚点无效时不改模型，超时抛出异常。
+ * @return 完成扫描时为真；初始锚点无效时返回假，不改模型也不产生反馈。
  */
-inline void optimizeJointJets(Model& m, double length, const GeometryOptions& options,
+inline bool optimizeJointJets(Model& m, double length, const GeometryOptions& options,
                               const OptimizerSettings& settings, JetMetrics& metrics,
                               const Deadline& deadline, const Problem::Constraints& shared,
                               const std::vector<unsigned char>* selected_nodes = nullptr,
@@ -680,7 +680,7 @@ inline void optimizeJointJets(Model& m, double length, const GeometryOptions& op
         anchors[end].u = m.anchor_parameters[end];
     }
     if (!std::isfinite(anchorObjective(m, m.x, anchors, 1.))) {
-        return;
+        return false;
     }
     const double discount = 1 - settings.cap_volume_weight;
     double cap = discount > 0 ? capVolume(m, m.x, anchors) : 0;
@@ -736,5 +736,6 @@ inline void optimizeJointJets(Model& m, double length, const GeometryOptions& op
     }
     m.cacheQuadrature();
     metrics.milliseconds += timer.elapsed();
+    return true;
 }
 } // namespace SweepCorridor::internal::h3

@@ -386,12 +386,18 @@ using Certificate = internal::cubic::Certificate;
  * @brief 复核连续支撑和全圆盘逐点 Jacobian 裕量，不重建地图覆盖。
  * @param corridor 非空走廊，世界坐标以米计，参数 u 归一化至 [0,1]。
  * @param planes 与该走廊分段对应的世界支撑平面。
- * @param seed_length 有限种子弧长（米）；正值额外要求中心沿单位截面法向的
- *        推进速度每单位 u 大于弧长的 2%，非正值不检查该项。
+ * @param seed_length 有限非负种子弧长（米）；正值额外要求中心沿单位截面法向的
+ *        推进速度每单位 u 大于弧长的 2%，零不检查该项。
  * @return 含失败段数及相对下界的证书；任一要求未证实时 safe() 为假。
  */
 inline Certificate certify(const Corridor& corridor, const std::vector<SupportPlane>& planes,
                            double seed_length = 0) {
+    if (!std::isfinite(seed_length) || seed_length < 0) {
+        Certificate failed;
+        failed.jacobian = false;
+        failed.jacobian_failed = 1;
+        return failed;
+    }
     internal::cubic::Geometry geometry;
     geometry.breaks = corridor.knots();
     geometry.controls = corridor.controls();

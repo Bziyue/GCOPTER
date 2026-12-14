@@ -64,7 +64,8 @@ struct GridRun {
      */
     CoverLayout makeLayout() const {
         StageTimer timer(settings.profile);
-        CoverLayout next(model.basis.breaks, context.seed, context.bounds, context.options);
+        CoverLayout next(model.basis.breaks, context.seed, context.bounds, context.options,
+                         &context.deadline);
         const double elapsed = timer.elapsed();
         auto& metrics = context.result.cover_metrics;
         metrics.topology_ms += elapsed;
@@ -264,17 +265,16 @@ struct GridRun {
         auto& metrics = context.result.jets;
         JointFeedback feedback;
         if (settings.joint_jet_steps) {
-            optimizeJointJets(model, context.length, context.options, settings, metrics, context.deadline,
-                              constraints, nullptr, settings.refresh_rounds ? &feedback : nullptr);
+            const bool ready = optimizeJointJets(model, context.length, context.options, settings, metrics,
+                                                 context.deadline, constraints, nullptr,
+                                                 settings.refresh_rounds ? &feedback : nullptr);
+            if (ready && settings.refresh_rounds) {
+                refineLocal(model, cover, context.length, context.index, context.bounds, context.options,
+                            settings, cache, context.result.cover_metrics, layout, metrics, context.deadline,
+                            feedback);
+            }
         }
-
-        // 优先按上一轮压力刷新，无刷新时直接处理端部。
-
-        if (settings.refresh_rounds) {
-            refineLocal(model, cover, context.length, context.index, context.bounds, context.options,
-                        settings, cache, context.result.cover_metrics, layout, metrics, context.deadline,
-                        feedback);
-        } else if (settings.end_steps) {
+        if (!settings.refresh_rounds && settings.end_steps) {
             optimizeEnds(model, context.options, context.length, settings, constraints, metrics,
                          context.deadline);
         }

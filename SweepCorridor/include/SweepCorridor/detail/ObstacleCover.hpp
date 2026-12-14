@@ -28,38 +28,85 @@ template<int D> struct GeometryPatch {
 // layout per knot refinement, while changing geometry reuses these intervals.
 // Dynamic support tests and separation planes are still computed each pass.
 struct CoverLayout {
-  struct Part {double begin,end;Bounds bounds;};
-  struct Span {size_t begin,end;Vec3 lower,upper;};
-  std::vector<Span> spans;
-  std::vector<Part> parts;
-  CoverLayout(const std::vector<double>& breaks,const std::vector<Vec3>& seed,const Bounds& bounds,const GeometryOptions& options) {
-    const double pad=options.robot_radius+options.safety_margin+options.certificate_margin;
-    std::vector<detail::LocalBox> boxes;
-    double length=0;Vec3 a,b=seed.front();
-    for(size_t j=1;j<seed.size();) {
-      a=b;if((a-seed[j]).norm()>options.local_progress)b=a+(seed[j]-a).normalized()*options.local_progress;else b=seed[j++];
-      const double end=length+(b-a).norm();
-      boxes.push_back({length,end,{(a.cwiseMin(b)-Vec3::Constant(options.local_range)).cwiseMax(bounds.lower+Vec3::Constant(pad)),
-                                   (a.cwiseMax(b)+Vec3::Constant(options.local_range)).cwiseMin(bounds.upper-Vec3::Constant(pad))}});
-      length=end;
+    struct Part {
+        double begin, end;
+        Bounds bounds;
+    };
+    struct Span {
+        std::size_t begin, end;
+        Vec3 lower, upper;
+    };
+    std::vector<Span> spans;
+    std::vector<Part> parts;
+
+    /**
+     * @brief 按种子弧长切分局部框并映射到各段，推进停滞、超容量或超时即失败。
+     * @param deadline 可选的生成预算，建框和分段共用。
+     */
+    CoverLayout(const std::vector<double>& breaks, const std::vector<Vec3>& seed, const Bounds& bounds,
+                const GeometryOptions& options, const Deadline* deadline = nullptr) {
+        constexpr std::size_t max_boxes = GeometryOptions::max_local_boxes;
+        const double pad = options.robot_radius + options.safety_margin + options.certificate_margin;
+        std::vector<detail::LocalBox> boxes;
+        double length = 0;
+        Vec3 next = seed.front();
+        for (std::size_t index = 1; index < seed.size();) {
+            if (deadline && boxes.size() % 1024 == 0) {
+                deadline->check();
+            }
+            const Vec3 start = next;
+            const double remaining = (start - seed[index]).norm();
+            if (remaining > options.local_progress) {
+                next = start + (seed[index] - start).normalized() * options.local_progress;
+            } else {
+                next = seed[index++];
+            }
+            const double end = length + (next - start).norm();
+            if (!(end > length) || !std::isfinite(end)) {
+                throw Failure{Status::InvalidInput, "local cover cannot advance"};
+            }
+            if (boxes.size() >= max_boxes ||
+                remaining > options.local_progress * (max_boxes - boxes.size())) {
+                throw Failure{Status::Capacity, "too many local cover boxes"};
+            }
+            const Vec3 lower = (start.cwiseMin(next) - Vec3::Constant(options.local_range))
+                                   .cwiseMax(bounds.lower + Vec3::Constant(pad));
+            const Vec3 upper = (start.cwiseMax(next) + Vec3::Constant(options.local_range))
+                                   .cwiseMin(bounds.upper - Vec3::Constant(pad));
+            boxes.push_back({length, end, {lower, upper}});
+            length = end;
+        }
+        spans.resize(breaks.size() - 1);
+        parts.reserve(spans.size() + boxes.size());
+        std::size_t first_box = 0;
+        for (std::size_t index = 0; index < spans.size(); ++index) {
+            if (deadline && index % 1024 == 0) {
+                deadline->check();
+            }
+            auto& span = spans[index];
+            span.begin = parts.size();
+            span.lower = Vec3::Constant(INFINITY);
+            span.upper = -span.lower;
+            const double start = breaks[index] * length;
+            const double end = breaks[index + 1] * length;
+            const double width = end - start;
+            while (first_box < boxes.size() && boxes[first_box].end <= start) {
+                ++first_box;
+            }
+            for (std::size_t part = first_box; part < boxes.size() && boxes[part].begin < end; ++part) {
+                const auto& box = boxes[part];
+                const double from = std::clamp((box.begin - start) / width, 0., 1.);
+                const double to = std::clamp((box.end - start) / width, 0., 1.);
+                if (to <= from) {
+                    continue;
+                }
+                parts.push_back({from, to, box.bounds});
+                span.lower = span.lower.cwiseMin(box.bounds.lower);
+                span.upper = span.upper.cwiseMax(box.bounds.upper);
+            }
+            span.end = parts.size();
+        }
     }
-    spans.resize(breaks.size()-1);
-    parts.reserve(spans.size()+boxes.size());
-    size_t first_box=0;
-    for(size_t i=0;i<spans.size();++i) {
-      auto& span=spans[i];span.begin=parts.size();span.lower=Vec3::Constant(INFINITY);span.upper=-span.lower;
-      const double s=breaks[i]*length,e=breaks[i+1]*length,h=e-s;
-      while(first_box<boxes.size() && boxes[first_box].end<=s) ++first_box;
-      for(size_t j=first_box;j<boxes.size() && boxes[j].begin<e;++j) {
-        const auto& box=boxes[j];
-        const double from=std::clamp((box.begin-s)/h,0.,1.),to=std::clamp((box.end-s)/h,0.,1.);
-        if(to<=from)continue;
-        parts.push_back({from,to,box.bounds});
-        span.lower=span.lower.cwiseMin(box.bounds.lower);span.upper=span.upper.cwiseMax(box.bounds.upper);
-      }
-      span.end=parts.size();
-    }
-  }
 };
 // The sphere separator uses the production BVH, metricSphereNormal and spatial
 // packets. Only the polynomial control count and emission of raw planes differ.

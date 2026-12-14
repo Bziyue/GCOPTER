@@ -8,8 +8,26 @@ using namespace gcopter::direct;
 void require(bool x, const char* why) {
   if (!x) throw std::runtime_error(why);
 }
+/** @brief 自动上限无效或局部推进停滞时应拒绝请求并保留原配置。 */
+void checkLocalLimits() {
+    const Bounds bounds{Vec3::Constant(-2), Vec3::Constant(2)};
+    const std::vector<Vec3> seed{{0, 0, 0}, {.01, 0, 0}};
+    Options options;
+    options.local_range = .001;
+    require(options.isValid(), "initial limits valid");
+    require(!configureLocalLimits(seed, bounds, options), "automatic radius below minimum");
+    require(options.max_radius == 1.5 && options.max_offset == 1.5, "rejected limits not committed");
+    options.local_range = 1;
+    require(configureLocalLimits(seed, bounds, options) && options.isValid(), "valid automatic limits");
+    options.local_progress = 1e-6;
+    require(!configureLocalLimits({{0, 0, 0}, {1, 0, 0}}, bounds, options), "too many local boxes");
+    require(!configureLocalLimits({{1e16, 0, 0}, {1e16 + 2, 0, 0}}, bounds, options), "stalled split");
+}
+
+/** @brief 验证演示配置、搜索边碰撞和精确路径。 */
 int main() {
   try {
+    checkLocalLimits();
     ompl::RNG::setSeed(23);
     Bounds bounds{Vec3(-2, -2, -2), Vec3(2, 2, 2)};
     ObstacleIndex obstacles({{Vec3::Zero(), .3}});

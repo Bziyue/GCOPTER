@@ -120,8 +120,9 @@ inline double Problem::objective(const Eigen::VectorXd& x, double mu, Eigen::Vec
         if (derivatives) {
             g->segment<3>(stateOffset(i)) += 2 * mu / gap * d;
             if (curvature) {
+                const Vec3 q = d / gap;
                 const Eigen::Matrix3d v =
-                    2 * mu / gap * Eigen::Matrix3d::Identity() + 4 * mu / (gap * gap) * d * d.transpose();
+                    2 * mu / gap * Eigen::Matrix3d::Identity() + 4 * mu * q * q.transpose();
                 h->diagonal[i].topLeftCorner<3, 3>() += v;
             }
         }

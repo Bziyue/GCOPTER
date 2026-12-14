@@ -78,6 +78,7 @@ struct OptimizerSettings {
      */
     bool isValid() const {
         if (iterations < 1 || corrector_iterations < 0 || inflation_iterations < 1 || fine_iterations < 1 ||
+            (coarse_start && inflation_iterations == std::numeric_limits<int>::max()) ||
             joint_jet_steps < 0 || joint_sweeps < 1 || refresh_rounds < 0 || end_steps < 0 ||
             end_nodes < 0 || cover_group_size < 1 || (refresh_rounds && !joint_jet_steps) ||
             (end_steps && !end_nodes)) {
@@ -527,7 +528,8 @@ inline Model Model::sampleSeed(const std::vector<Vec3>& seed, double spacing, do
     }
     if (breaks.front() != 0 || breaks.back() != 1 || breaks.size() > maxNodes ||
         std::adjacent_find(breaks.begin(), breaks.end(), [](double left, double right) {
-            return !(left < right);
+            const double width = right - left;
+            return !(width > 0) || !std::isfinite(12 / (width * width));
         }) != breaks.end()) {
         throw std::invalid_argument("invalid Hermite knots");
     }
@@ -539,8 +541,14 @@ inline Model Model::sampleSeed(const std::vector<Vec3>& seed, double spacing, do
     for (int node = 0; node < out.basis.count; ++node) {
         const double distance = length * out.basis.breaks[node];
         const int edge = path.segment(distance);
-        const double fraction = (distance - path.arc[edge]) / (path.arc[edge + 1] - path.arc[edge]);
-        out.reference[node] = seed[edge] + fraction * (seed[edge + 1] - seed[edge]);
+        if (node == 0) {
+            out.reference[node] = seed.front();
+        } else if (node == out.basis.count - 1) {
+            out.reference[node] = seed.back();
+        } else {
+            const double fraction = (distance - path.arc[edge]) / (path.arc[edge + 1] - path.arc[edge]);
+            out.reference[node] = seed[edge] + fraction * (seed[edge + 1] - seed[edge]);
+        }
         const Vec3 tangent = path.smoothTangent(distance, edge, smoothing);
         if (!node) {
             axis = tangent.unitOrthogonal();

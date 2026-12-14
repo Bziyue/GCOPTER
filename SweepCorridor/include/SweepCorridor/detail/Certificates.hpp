@@ -31,8 +31,12 @@ struct Certificate {
 template <int D> inline double supportBound(const Curve<D, V9>& p, const Vec3& normal, double bound) {
     double violation = -INFINITY;
     for (const auto& v : p) {
-        violation = std::max(violation, normal.dot(v.template head<3>()) +
-                                            (shape(v).transpose() * normal).norm() - bound);
+        const double residual =
+            normal.dot(v.template head<3>()) + (shape(v).transpose() * normal).norm() - bound;
+        if (!std::isfinite(residual)) {
+            return INFINITY;
+        }
+        violation = std::max(violation, residual);
     }
     return violation;
 }
@@ -53,7 +57,7 @@ inline bool supportCertificate(const Curve<D, V9>& p, const Vec3& n, double b, i
                                int depth = 0) {
     const double violation = supportBound<D>(p, n, b);
     r.support_depth = std::max(r.support_depth, depth);
-    if (violation <= 1e-9 || depth == budget) {
+    if (!std::isfinite(violation) || violation <= 1e-9 || depth == budget) {
         ++r.support_leaves;
         r.support_residual = std::max(r.support_residual, violation);
         return violation <= 1e-9;
@@ -323,6 +327,13 @@ inline Certificate certify(const Geometry& g, const std::vector<detail::SupportP
                            int support_depth = 9, JacobianRequirement requirement = {}) {
     Certificate out;
     for (const auto& c : cover) {
+        if (c.span < 0 || static_cast<std::size_t>(c.span) >= g.pieces() || !c.normal.allFinite() ||
+            !std::isfinite(c.bound) || !(0 <= c.begin && c.begin <= c.end && c.end <= 1)) {
+            out.support = false;
+            ++out.support_failed;
+            out.support_residual = INFINITY;
+            return out;
+        }
         const bool ok = supportCertificate<3>(restrictCurve<3>(g.curve(c.span), c.begin, c.end), c.normal,
                                               c.bound, support_depth, out);
         out.support_failed += !ok;

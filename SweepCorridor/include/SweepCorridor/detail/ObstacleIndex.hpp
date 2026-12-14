@@ -93,24 +93,33 @@ inline double ObstacleIndex::supportExtent(int id, const Vec3& direction) const 
                              : obstacles_[id].radius*direction.norm();
 }
 
+/** @brief 检查闭线段净空，按端点及边长尺度保守补偿球心投影的舍入误差。 */
 inline bool ObstacleIndex::segmentFree(const Vec3& a, const Vec3& b, double padding) const {
-  if(!a.allFinite() || !b.allFinite() || !(padding>=0) || !std::isfinite(padding)) return false;
-  std::vector<int> ids;
-  query(a.cwiseMin(b) - Vec3::Constant(padding), a.cwiseMax(b) + Vec3::Constant(padding), ids);
-  const Vec3 direction = b - a;
-  const double length2 = direction.squaredNorm();
-  for (int id : ids) {
-    const auto& obstacle = obstacles_[id];
-    if (voxel_half_width_ > 0) {
-      if (segmentVoxelDistanceSquared(a, b, obstacle.center, voxel_half_width_) <= padding * padding)
+    if (!a.allFinite() || !b.allFinite() || !(padding >= 0) || !std::isfinite(padding)) {
         return false;
-    } else {
-      const double t = length2 > 0 ? std::clamp((obstacle.center-a).dot(direction)/length2, 0., 1.) : 0.;
-      const double radius = obstacle.radius + padding;
-      if ((a+t*direction-obstacle.center).squaredNorm() <= radius*radius) return false;
     }
-  }
-  return true;
+    std::vector<int> ids;
+    query(a.cwiseMin(b) - Vec3::Constant(padding), a.cwiseMax(b) + Vec3::Constant(padding), ids);
+    const Vec3 direction = b - a;
+    const double length2 = direction.squaredNorm();
+    const double scale = std::max({a.cwiseAbs().maxCoeff(), b.cwiseAbs().maxCoeff(), std::sqrt(length2)});
+    const double epsilon = 64 * std::numeric_limits<double>::epsilon() * scale;
+    for (int id : ids) {
+        const auto& obstacle = obstacles_[id];
+        if (voxel_half_width_ > 0) {
+            if (segmentVoxelDistanceSquared(a, b, obstacle.center, voxel_half_width_) <= padding * padding) {
+                return false;
+            }
+        } else {
+            const double fraction = length2 > 0
+                ? std::clamp((obstacle.center - a).dot(direction) / length2, 0., 1.) : 0.;
+            const double radius = obstacle.radius + padding + epsilon;
+            if (!((a + fraction * direction - obstacle.center).squaredNorm() > radius * radius)) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 // Quantization controls only the ordering. Each leaf still encloses the

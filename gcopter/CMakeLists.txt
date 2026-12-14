@@ -59,6 +59,10 @@ endif()
 include(CTest)
 if(BUILD_TESTING)
   enable_testing()
+  add_test(NAME direct_demo_invalid_options COMMAND direct_corridor_demo --ros-args -p local_range:=0.0)
+  set_tests_properties(direct_demo_invalid_options PROPERTIES TIMEOUT 10
+    ENVIRONMENT "ROS_LOG_DIR=${CMAKE_CURRENT_BINARY_DIR}/ros_logs;ROS_AUTOMATIC_DISCOVERY_RANGE=OFF"
+    PASS_REGULAR_EXPRESSION "invalid demo geometry/search/height parameters")
   add_executable(direct_search_test tests/direct_search_test.cpp)
   target_link_libraries(direct_search_test PRIVATE SweepCorridor::SweepCorridor ${OMPL_LIBRARIES})
   target_link_directories(direct_search_test PRIVATE ${OMPL_LIBRARY_DIRS})

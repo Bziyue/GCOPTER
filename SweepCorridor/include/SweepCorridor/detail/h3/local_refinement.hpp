@@ -162,12 +162,15 @@ inline std::vector<double> sectionGains(const Geometry& g, const std::vector<Sup
  * @param model 节点与共享导数一致的世界几何模型。
  * @param settings 已校验的优化配置。
  * @param feedback 上次联合扫描的逐节点压力和相对体积收益。
- * @return 逐段布尔掩码；无障碍压力的段不选。
+ * @return 逐段布尔掩码；反馈尺寸不符时不选任何段。
  */
 inline std::vector<unsigned char> pressureSpans(const Model& model, const OptimizerSettings& settings,
                                                 const JointFeedback& feedback) {
     const int n = model.basis.count;
     std::vector<unsigned char> spans(n - 1, 0);
+    if (feedback.nodes.size() != static_cast<std::size_t>(n)) {
+        return spans;
+    }
     // 固定边界的法向不会改善，故仅使用障碍支撑的压力。
 
     auto pressure = [&](int span) {
@@ -279,6 +282,9 @@ inline void refineLocal(Model& model, std::vector<internal::detail::SupportPlane
                         cubic::CoverMetrics& timings, const cubic::CoverLayout& layout, JetMetrics& metrics,
                         Deadline& deadline, JointFeedback& feedback) {
     const int n = model.basis.count;
+    if (feedback.nodes.size() != static_cast<std::size_t>(n)) {
+        return;
+    }
     for (int round = 0; round < settings.refresh_rounds; ++round) {
         const auto spans = pressureSpans(model, settings, feedback);
 
@@ -318,8 +324,10 @@ inline void refineLocal(Model& model, std::vector<internal::detail::SupportPlane
             auto local = settings;
             local.joint_sweeps = 1;
             const double before = metrics.milliseconds;
-            optimizeJointJets(model, length, options, local, metrics, deadline, *constraints, &nodes,
-                              &feedback);
+            if (!optimizeJointJets(model, length, options, local, metrics, deadline, *constraints, &nodes,
+                                   &feedback)) {
+                break;
+            }
             metrics.local_joint_ms += metrics.milliseconds - before;
         }
         if (settings.end_steps) {

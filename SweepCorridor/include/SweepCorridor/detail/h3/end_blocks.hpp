@@ -276,9 +276,9 @@ struct CenterBlock {
                 gradient->segment<3>(stateOffset(i)) += 2 * mu / gap * center;
             }
             if (hessian) {
+                const Vec3 q = center / gap;
                 hessian->diagonal[i].topLeftCorner<3, 3>().diagonal().array() += 2 * mu / gap;
-                hessian->diagonal[i].topLeftCorner<3, 3>().noalias() +=
-                    4 * mu / (gap * gap) * center * center.transpose();
+                hessian->diagonal[i].topLeftCorner<3, 3>().noalias() += 4 * mu * q * q.transpose();
             }
         }
         for (const auto& group : groups) {
@@ -459,9 +459,11 @@ inline bool optimizeCenter(CenterBlock& patch, std::array<Anchor, 2>& anchors, d
     Eigen::VectorXd d = Eigen::VectorXd::Zero(patch.size), gradient, step, inverse_v;
     BlockTridiagonal hessian;
     const double mu = 1e-5 / n, anchor_mu = 1e-5, discount = 1 - settings.cap_volume_weight;
-    if (!std::isfinite(patch.anchorCost(anchors, anchor_mu))) {
+    auto initial = anchors;
+    if (!std::isfinite(patch.anchorCost(initial, anchor_mu))) {
         return false;
     }
+    anchors = initial;
     const double initial_cap = discount > 0 ? capVolume(model, model.x, anchors) : 0;
     double cap = initial_cap;
     for (int iteration = 0; iteration < settings.end_steps; ++iteration) {
@@ -582,9 +584,9 @@ inline void optimizeEnds(Model& model, const GeometryOptions& options, double le
         if (!optimizeCenter(patch, anchors, length, settings, metrics, deadline)) {
             break;
         }
-    }
-    for (int i = 0; i < 2; ++i) {
-        model.anchor_parameters[i] = anchors[i].u;
+        for (int index = 0; index < 2; ++index) {
+            model.anchor_parameters[index] = anchors[index].u;
+        }
     }
     metrics.end_ms += timer.elapsed();
 }

@@ -154,6 +154,9 @@ struct Differential {
 // 几何与资源配置。长度为米，时间预算为毫秒。
 
 struct GeometryOptions {
+    /** 每条种子的局部框硬上限，生成器与适配层共用。 */
+    static constexpr std::size_t max_local_boxes = 65536;
+
     double control_spacing = 0.4;
     double min_radius = 0.03;
     double max_radius = 1.5;
@@ -190,7 +193,9 @@ struct GeometryOptions {
                 return false;
             }
         }
-        return max_radius > min_radius && max_controls >= 2 && max_refinements >= 0 &&
+        const double offset_squared = max_offset * max_offset;
+        return offset_squared > 0 && std::isfinite(offset_squared) && max_radius > min_radius &&
+               max_controls >= 2 && max_refinements >= 0 &&
                max_refinements <= 20 && certificate_depth >= 0 && certificate_depth <= 20 &&
                std::isfinite(robot_radius + safety_margin + certificate_margin);
     }

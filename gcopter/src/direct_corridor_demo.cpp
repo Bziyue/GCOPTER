@@ -59,6 +59,7 @@ void writePoints(const fs::path& path, const std::vector<Vec3>& p) {
 
 class DirectDemo final : public rclcpp::Node {
  public:
+  /** @brief 读取并校验主库配置及演示节点特有的搜索、地图和高度参数。 */
   DirectDemo() : Node("direct_demo") {
     frame_ = declare_parameter<std::string>("frame", "odom");
     resolution_ = declare_parameter<double>("resolution", .25);
@@ -86,8 +87,7 @@ class DirectDemo final : public rclcpp::Node {
     if (!bounds_.lower.allFinite() || !bounds_.upper.allFinite() ||
         (bounds_.upper.array() <= bounds_.lower.array()).any() ||
         !std::isfinite(resolution_) || resolution_ <= 0 ||
-        !std::isfinite(options_.local_progress) || options_.local_progress < 1e-6 ||
-        !std::isfinite(options_.local_range) || options_.local_range < 0 ||
+        !options_.isValid() || options_.local_progress < 1e-6 ||
         !std::isfinite(reference_clearance_) || reference_clearance_ < 0 ||
         !std::isfinite(search_timeout_) || search_timeout_ <= 0 ||
         !std::isfinite(search_range_) || search_range_ <= 0 ||
@@ -400,6 +400,7 @@ class DirectDemo final : public rclcpp::Node {
     }
     return path;
   }
+  /** @brief 搜索种子并复核自动调整后的配置，仅对合法请求生成和比较走廊。 */
   void plan(const SearchMap& search) {
     const auto begin = Clock::now();
     const auto id = ++request_;
@@ -424,32 +425,15 @@ class DirectDemo final : public rclcpp::Node {
       for (std::size_t k = 1; k < seed.size(); ++k)
         edges_ok &= search.segmentFree(seed[k - 1], seed[k]);
       if (edges_ok) {
-        valid_seed=true;
         status("GENERATING request=" + std::to_string(id));
-        // Match the frozen-input experiments: local boxes provide the real
-        // expansion limits, so radius/offset bounds must not clip at 1.5 m.
-        if (request_options.local_range > 0) {
-          const double pad = options_.robot_radius + options_.safety_margin +
-                             options_.certificate_margin;
-          Vec3 a, b = seed.front();
-          double diagonal = 0;
-          for (std::size_t i = 1; i < seed.size();) {
-            a = b;
-            if ((a - seed[i]).norm() > options_.local_progress)
-              b = a + (seed[i] - a).normalized() * options_.local_progress;
-            else
-              b = seed[i++];
-            const Vec3 lower = (a.cwiseMin(b) - Vec3::Constant(options_.local_range))
-                                   .cwiseMax(bounds_.lower + Vec3::Constant(pad));
-            const Vec3 upper = (a.cwiseMax(b) + Vec3::Constant(options_.local_range))
-                                   .cwiseMin(bounds_.upper - Vec3::Constant(pad));
-            diagonal = std::max(diagonal, (upper - lower).norm());
-          }
-          request_options.max_radius = .5 * diagonal + .001;
-          request_options.max_offset = diagonal + .001;
+        if (configureLocalLimits(seed, bounds_, request_options)) {
+            valid_seed = true;
+            result = sc::Generator(request_options).generate(seed, *map_, bounds_);
+        } else {
+            result.status = sc::Status::InvalidInput;
+            result.message = "invalid automatic corridor limits";
         }
-        result = sc::Generator(request_options).generate(seed, *map_, bounds_);
-        outcome=result?"PASS":sc::statusName(result.status);
+        outcome = result ? "PASS" : sc::statusName(result.status);
       } else
         outcome = "SEARCH_EDGE_COLLISION";
     }
