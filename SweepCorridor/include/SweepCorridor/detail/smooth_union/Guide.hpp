@@ -5,6 +5,16 @@
 namespace SweepCorridor::internal::smooth_union {
 
 /**
+ * @brief 六项单纯形上 Σp^(3/2) ≥ 1/√6，故封顶最大损失小于带宽的 0.4 倍。
+ * @param cell 已确定封顶带宽的单元。
+ * @param index 面编号，仅前六个框面需要预留封顶损失。
+ * @return 额外内移量（米）。
+ */
+inline double capMargin(const SmoothUnionCell& cell, std::size_t index) {
+    return index < box_faces ? cap_loss_ratio * cell.cap_width : 0;
+}
+
+/**
  * @brief 计算保证位于恢复场严格内核所需的面余量。
  * @param cell 已有正面带宽的单元。
  * @param blend 正的并集带宽（米）。
@@ -25,10 +35,11 @@ inline double coreMargin(const SmoothUnionCell& cell, double blend) {
 inline double reach(const SmoothUnionCell& cell, const Vec3& origin, const Vec3& direction,
                     double margin) {
     double distance = infinity;
-    for (const auto& face : cell.faces) {
+    for (std::size_t index = 0; index < cell.faces.size(); ++index) {
+        const auto& face = cell.faces[index];
         const double rate = face.normal.dot(direction);
         if (rate > 0) {
-            const double gap = -face.signedDistance(origin) - margin;
+            const double gap = -face.signedDistance(origin) - margin - capMargin(cell, index);
             distance = std::min(distance, std::max(0.0, gap) / rate);
         }
     }
@@ -118,8 +129,8 @@ inline std::vector<std::array<Vec3, 4>> guide(const std::vector<SmoothUnionCell>
                          path[index + 1] - offsets[index + 1], path[index + 1]};
         const double margin = coreMargin(cell, blend);
         for (const auto& point : curves[index]) {
-            for (const auto& face : cell.faces) {
-                if (!(face.signedDistance(point) < -margin)) {
+            for (std::size_t side = 0; side < cell.faces.size(); ++side) {
+                if (!(cell.faces[side].signedDistance(point) < -margin - capMargin(cell, side))) {
                     throw Failure{Status::VerificationFailed, "guide leaves cell core"};
                 }
             }

@@ -26,7 +26,7 @@ struct SmoothUnionOptions {
     double robot_radius = 0.2;        ///< 机体球半径（米）。
     double safety_margin = 0.05;      ///< 额外安全距离（米）。
     double certificate_margin = 0.002; ///< 分离证书附加净空（米）。
-    double local_range = 3.0;         ///< 保护段包围盒各侧扩展量（米）。
+    double local_range = 3.0;         ///< 保护段各侧名义视野（米），大于一米时另外补偿圆角损失。
     double local_progress = 7.0;      ///< 单个主单元保护段长度上限（米）。
     double budget_ms = 1000.0;        ///< 单次生成的时间预算（毫秒）。
     int explore_rays = 4;             ///< 每段横向射线数，零关闭全部辅助探索。
@@ -77,7 +77,7 @@ struct SmoothUnionFace {
      * @return 单位法向下的距离（米），半空间内非正。
      */
     double signedDistance(const Vec3& point) const {
-        return normal.dot(point) - bound;
+        return normal.x() * point.x() + (normal.y() * point.y() + normal.z() * point.z()) - bound;
     }
 };
 
@@ -90,6 +90,8 @@ struct SmoothUnionCell {
     std::vector<SmoothUnionFace> faces;
     double face_width = 0;     ///< 面最大值的紧支撑带宽（米）。
     bool is_primary = false;
+    double cap_width = 0;      ///< 同框共用的六面圆角封顶带宽（米）。
+    double protected_slack = std::numeric_limits<double>::infinity(); ///< 中间种子顶点的封顶后余量（米）。
 
     /**
      * @brief 利用六个框面计算单元场的保守下界。

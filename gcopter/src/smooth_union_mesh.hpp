@@ -9,6 +9,8 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <deque>
 #include <limits>
 #include <stdexcept>
 #include <unordered_map>
@@ -24,7 +26,7 @@ using Clock = std::chrono::steady_clock;
 
 /** @brief 单次提取的硬上限，所有降采样尝试共用同一时限。 */
 struct Budget {
-    std::size_t max_samples = 600000;
+    std::size_t max_samples = 1800000;
     std::size_t max_crossings = 240000;
     std::size_t max_triangles = 480000;
     double timeout_ms = 2000;
@@ -103,18 +105,30 @@ struct GridHash {
     }
 };
 
-/** @brief 格点场值及以该点为下角的立方体处理标记。 */
+/** @brief 仅在变号立方体内恢复世界坐标。 */
 struct Sample {
     Grid index;
     Vec3 point;
     double value;
+};
+
+/**
+ * @brief 共享格点。四面体的边从较小端点出发只有七种非零偏移。
+ * 各层梯度是单位法向的凸组合，故场为 1-Lipschitz。相邻格点的绝对值下界超过三步时，
+ * 只传递同号且扣除一步的下界；它仍超过立方体对角线，所有变号单元的角点均为实测值。
+ */
+struct Lattice {
+    double value = std::numeric_limits<double>::quiet_NaN();
+    std::array<std::uint32_t, 7> cuts{};
     bool visited = false;
 };
 
 /**
  * @brief 在变号边上插值。曲率大时沿边做有括区间保护的牛顿修正，不跨出四面体。
+ * @param corridor 待求零点的走廊。
  * @param inside 非正端点。
  * @param outside 正端点。
+ * @return 边上的零点近似（米）。
  */
 inline Vec3 interpolate(const SmoothUnionCorridor& corridor, const Sample& inside,
                         const Sample& outside) {
@@ -125,7 +139,7 @@ inline Vec3 interpolate(const SmoothUnionCorridor& corridor, const Sample& insid
     for (int iteration = 0; iteration < 4; ++iteration) {
         const Vec3 point = inside.point + fraction * delta;
         const auto jet = corridor.query(point);
-        if (std::abs(jet.value) < 0.002) {
+        if (std::abs(jet.value) < 0.001) {
             return point;
         }
         if (jet.value > 0) {
@@ -192,64 +206,109 @@ inline Marker extractGrid(const SmoothUnionCorridor& corridor, const Vec3& origi
     mesh.scale.x = 1;
     mesh.scale.y = 1;
     mesh.scale.z = 1;
-    mesh.color.r = 0.10f;
-    mesh.color.g = 0.66f;
-    mesh.color.b = 0.48f;
-    mesh.color.a = 0.42f;
+    mesh.color.r = 0.14f;
+    mesh.color.g = 0.76f;
+    mesh.color.b = 0.52f;
+    mesh.color.a = 0.40f;
 
     const std::array<Grid, 8> offsets{{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {1, 1, 0},
                                        {0, 0, 1}, {1, 0, 1}, {0, 1, 1}, {1, 1, 1}}};
     constexpr int tetrahedra[6][4] = {{0, 1, 3, 7}, {0, 3, 2, 7}, {0, 2, 6, 7},
                                       {0, 6, 4, 7}, {0, 4, 5, 7}, {0, 5, 1, 7}};
-    std::unordered_map<Grid, Sample, GridHash> samples;
-    std::unordered_map<Grid, Vec3, GridHash> crossings;
-    samples.reserve(estimate);
-    const auto sample = [&](const Grid& index) -> Sample& {
-        auto [entry, inserted] = samples.try_emplace(index);
-        if (inserted) {
-            if (samples.size() > budget.max_samples) {
-                throw CapacityExceeded("smooth union sample budget exceeded");
-            }
-            const Vec3 point = origin + step * index.cast<double>();
-            const double value = corridor.query(point).value;
-            if (!std::isfinite(value)) {
-                throw std::runtime_error("non-finite smooth union field");
-            }
-            entry->second = {index, point, value};
+    Grid low = boxes.empty() ? Grid::Zero() : boxes.front().lower;
+    Grid high = boxes.empty() ? Grid::Zero() : boxes.front().upper;
+    for (const auto& box : boxes) {
+        low = low.cwiseMin(box.lower);
+        high = high.cwiseMax(box.upper);
+    }
+    const std::size_t dense_limit = std::min({budget.max_samples, std::vector<Lattice>().max_size(),
+                                              std::size_t{4000000}});
+    std::size_t extent = boxes.empty() ? 0 : 1;
+    std::array<std::size_t, 3> stride{};
+    for (int axis = 0; extent > 0 && axis < high.size(); ++axis) {
+        stride[axis] = extent;
+        const std::int64_t span = static_cast<std::int64_t>(high[axis]) - static_cast<std::int64_t>(low[axis]) + 1;
+        if (span <= 0 || static_cast<std::uint64_t>(span) > dense_limit) {
+            extent = 0;
+            break;
         }
-        return entry->second;
+        const auto width = static_cast<std::size_t>(span);
+        if (extent > dense_limit / width) {
+            extent = 0;
+            break;
+        }
+        extent *= width;
+    }
+    std::vector<Lattice> dense(extent);
+    std::unordered_map<Grid, Lattice, GridHash> sparse;
+    std::deque<Vec3> crossings;
+    mesh.points.reserve(3 * std::min({estimate / 2, budget.max_triangles, std::size_t{240000}}));
+    const auto lookup = [&](const Grid& index) -> Lattice& {
+        if (extent == 0) {
+            return sparse[index];
+        }
+        const auto x = static_cast<std::size_t>(index.x() - low.x());
+        const auto y = static_cast<std::size_t>(index.y() - low.y());
+        const auto z = static_cast<std::size_t>(index.z() - low.z());
+        return dense[x + stride[1] * y + stride[2] * z];
     };
-
-    /** @brief 六个四面体沿同一体对角线切分，边的两倍中点唯一标识共享交点。 */
+    const int max_index = std::max(low.cwiseAbs().maxCoeff(), high.cwiseAbs().maxCoeff());
+    const double guard = 64 * std::numeric_limits<double>::epsilon() *
+                         (1 + origin.cwiseAbs().maxCoeff() + step * max_index);
+    const double advance = step + guard;
+    const auto sample = [&](const Grid& index, double previous) -> Lattice& {
+        auto& entry = lookup(index);
+        if (std::isnan(entry.value)) {
+            if (std::abs(previous) > 3 * advance) {
+                entry.value = previous - std::copysign(advance, previous);
+            } else {
+                const Vec3 point = origin + step * index.cast<double>();
+                entry.value = corridor.query(point).value;
+                if (!std::isfinite(entry.value)) {
+                    throw std::runtime_error("non-finite smooth union field");
+                }
+            }
+        }
+        return entry;
+    };
     const auto cut = [&](const Sample* inside, const Sample* outside) -> const Vec3& {
-        auto [entry, inserted] = crossings.try_emplace(inside->index + outside->index);
-        if (inserted) {
-            if (crossings.size() > budget.max_crossings) {
+        const Grid delta = (inside->index - outside->index).cwiseAbs();
+        const auto slot = delta.x() + 2 * delta.y() + 4 * delta.z() - 1;
+        auto& id = lookup(inside->index.cwiseMin(outside->index)).cuts[slot];
+        if (id == 0) {
+            if (crossings.size() >= budget.max_crossings ||
+                crossings.size() >= std::numeric_limits<std::uint32_t>::max()) {
                 throw CapacityExceeded("smooth union crossing budget exceeded");
             }
-            entry->second = interpolate(corridor, *inside, *outside);
+            crossings.push_back(interpolate(corridor, *inside, *outside));
+            id = static_cast<std::uint32_t>(crossings.size());
         }
-        return entry->second;
+        return crossings[id - 1];
     };
     std::size_t work = 0;
     const auto march = [&](const Grid& base) {
         if ((++work & 255u) == 0) {
             budget.check(start);
         }
-        auto& lower = sample(base);
+        auto& lower = sample(base, 0);
         if (lower.visited) {
             return;
         }
         lower.visited = true;
-        std::array<const Sample*, 8> corners;
-        corners[0] = &lower;
+        std::array<double, 8> values;
+        values[0] = lower.value;
         bool mixed = false;
-        for (std::size_t index = 1; index < corners.size(); ++index) {
-            corners[index] = &sample(base + offsets[index]);
-            mixed |= (corners[index]->value <= 0) != (lower.value <= 0);
+        for (std::size_t index = 1; index < values.size(); ++index) {
+            values[index] = sample(base + offsets[index], values[index & (index - 1)]).value;
+            mixed |= (values[index] <= 0) != (lower.value <= 0);
         }
         if (!mixed) {
             return;
+        }
+        std::array<Sample, 8> corners;
+        for (std::size_t index = 0; index < corners.size(); ++index) {
+            const Grid key = base + offsets[index];
+            corners[index] = {key, origin + step * key.cast<double>(), values[index]};
         }
         for (const auto& tetrahedron : tetrahedra) {
             const Sample* inside[4];
@@ -257,10 +316,10 @@ inline Marker extractGrid(const SmoothUnionCorridor& corridor, const Vec3& origi
             int negative = 0;
             int positive = 0;
             for (int index : tetrahedron) {
-                if (corners[index]->value <= 0) {
-                    inside[negative++] = corners[index];
+                if (corners[index].value <= 0) {
+                    inside[negative++] = &corners[index];
                 } else {
-                    outside[positive++] = corners[index];
+                    outside[positive++] = &corners[index];
                 }
             }
             if (negative == 0 || positive == 0) {
@@ -292,11 +351,12 @@ inline Marker extractGrid(const SmoothUnionCorridor& corridor, const Vec3& origi
             }
         }
     }
+    mesh.colors.assign(mesh.points.size(), mesh.color);
     return mesh;
 }
 
 /**
- * @brief 按最薄主框调细步长，容量不足时降采样，但至少保留两格横截面。
+ * @brief 按总面数的立方根调节三维采样工作量，再用最薄主框限制步长。
  * @param corridor 只读的 W 走廊，空走廊返回空点表。
  * @param budget 单次提取的格点、交点、三角形和时间上限。
  * @return 世界坐标三角面；预算不足或超时时抛出运行时异常。
@@ -309,15 +369,31 @@ inline Marker extract(const SmoothUnionCorridor& corridor, const Budget& budget 
         const auto& cell = corridor.cells()[index];
         width = std::min(width, (cell.upper - cell.lower).minCoeff());
     }
-    double step = std::min(0.28, width / 4);
+    const double nominal = std::clamp(0.02 * std::cbrt(corridor.totalFaces()), 0.175, 0.25);
+    double step = std::min(nominal, width / 4);
     std::vector<GridBox> boxes;
+    const auto tryOrigin = [&](const Vec3& origin, double current_step) -> Marker {
+        const auto estimate = planGrid(corridor, origin, current_step, budget, start, boxes);
+        if (estimate == 0 && !corridor.empty()) {
+            return {};
+        }
+        auto mesh = extractGrid(corridor, origin, current_step, boxes, estimate, budget, start);
+        budget.check(start);
+        return mesh;
+    };
     while (step > 0 && std::isfinite(step)) {
         const auto estimate = planGrid(corridor, bounds.lower, step, budget, start, boxes);
         if (estimate > 0 || corridor.empty()) {
             try {
                 auto mesh = extractGrid(corridor, bounds.lower, step, boxes, estimate, budget, start);
                 budget.check(start);
-                return mesh;
+                if (!mesh.points.empty() || corridor.empty()) {
+                    return mesh;
+                }
+                auto aligned = tryOrigin(corridor.cells().front().first, step);
+                if (!aligned.points.empty()) {
+                    return aligned;
+                }
             } catch (const CapacityExceeded&) {
                 if (step >= width / 2) {
                     throw;
@@ -327,7 +403,8 @@ inline Marker extract(const SmoothUnionCorridor& corridor, const Budget& budget 
         if (step >= width / 2) {
             break;
         }
-        step = std::min(step * 1.5, width / 2);
+        const double growth = estimate == 0 ? 1.125 : 1.5;
+        step = std::min(step * growth, width / 2);
     }
     throw std::runtime_error("insufficient smooth union grid budget");
 }

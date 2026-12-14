@@ -51,15 +51,43 @@ inline std::vector<Vec3> preflight(const Scene& scene, const std::vector<Vec3>& 
 }
 
 /**
+ * @brief 在弧长上限内尝试合并方向相近的短边，实际可行性须逐顶点复核。
+ * @param path 经预检的种子折线。
+ * @param index 第一条边的终点序号。
+ * @param scene 生成参数与时限。
+ * @return 待试的保护段终点序号，长边或折返时不合并。
+ */
+inline std::size_t spanEnd(const std::vector<Vec3>& path, std::size_t index, const Scene& scene) {
+    const Vec3 direction = path[index] - path[index - 1];
+    double length = direction.norm();
+    const Vec3 tangent = direction / length;
+    const double limit = std::min(scene.options.local_progress, 3.3 * length);
+    while (length < limit && index + 1 < path.size()) {
+        scene.deadline.check();
+        const Vec3 next = path[index + 1] - path[index];
+        const double step = next.norm();
+        if (step > limit - length || next.dot(tangent) < 0.8 * step) {
+            break;
+        }
+        length += step;
+        ++index;
+    }
+    return index;
+}
+
+/**
  * @brief 按推进上限拆分原种子边，每段在扣除净空的世界框中独立构造主单元。
  * @param scene 有效场景及本次预算。
  * @param path 通过预检的非退化世界折线（米）。
  * @param bounds 有效世界边界（米）。
+ * @param[out] cache 供同框视点复用的候选前缀，超出缓存预算时重新查询。
  * @return 按路径排列的主单元；容量、净空、数值或时限不满足时中断。
  */
 inline std::vector<SmoothUnionCell> primaryCells(const Scene& scene, const std::vector<Vec3>& path,
-                                                  const Bounds& bounds) {
-    const Vec3 range = Vec3::Constant(scene.options.local_range);
+                                               const Bounds& bounds, std::vector<Candidates>& cache) {
+    const double nominal = scene.options.local_range;
+    const double rounding = std::clamp(nominal - 1.0, 0.0, 2.0);
+    const Vec3 range = Vec3::Constant(nominal + 0.7 * rounding);
     Bounds inset;
     for (int axis = 0; axis < bounds.lower.size(); ++axis) {
         inset.lower[axis] = std::nextafter(static_cast<double>(bounds.lower[axis] + scene.padding), infinity);
@@ -67,10 +95,12 @@ inline std::vector<SmoothUnionCell> primaryCells(const Scene& scene, const std::
     }
     const double progress = scene.options.local_progress;
     std::vector<SmoothUnionCell> cells;
-    std::vector<Candidate> active;
+    Workspace work;
+    std::size_t available = 8 * 1024 * 1024;
     for (std::size_t index = 1; index < path.size(); ++index) {
         scene.deadline.check();
         const Vec3& start = path[index - 1];
+        std::size_t end = spanEnd(path, index, scene);
         const Vec3 edge = path[index] - start;
         const double count = std::max(1.0, std::ceil(edge.norm() / progress));
         if (count > static_cast<double>(scene.options.max_cells - cells.size())) {
@@ -84,7 +114,7 @@ inline std::vector<SmoothUnionCell> primaryCells(const Scene& scene, const std::
             SmoothUnionCell cell;
             cell.is_primary = true;
             cell.first = first;
-            cell.last = path[index];
+            cell.last = path[end];
             if (part < segments) {
                 cell.last = start + (part / count) * edge;
             }
@@ -98,10 +128,40 @@ inline std::vector<SmoothUnionCell> primaryCells(const Scene& scene, const std::
             if ((cell.lower.array() >= lower.array()).any() || (cell.upper.array() <= upper.array()).any()) {
                 throw Failure{Status::InsufficientClearance, "seed outside inset world"};
             }
-            inflate(scene, candidates(scene, cell), cell, active);
+            const double room = (lower - cell.lower).cwiseMin(cell.upper - upper).minCoeff();
+            cell.cap_width = std::min({3.0, 0.85 * nominal, room});
+            auto input = candidates(scene, cell);
+            try {
+                inflate(scene, input, cell, work);
+                for (std::size_t vertex = index - 1; end > index && vertex <= end; ++vertex) {
+                    scene.deadline.check();
+                    for (std::size_t side = 0; side < cell.faces.size(); ++side) {
+                        const double slack = -cell.faces[side].signedDistance(path[vertex]) - capMargin(cell, side);
+                        if (!(slack > 0.115)) {
+                            throw Failure{Status::InsufficientClearance, "seed leaves merged cell"};
+                        }
+                        cell.protected_slack = std::min(cell.protected_slack, slack);
+                    }
+                }
+            } catch (const Failure& failure) {
+                if (end == index || (failure.status != Status::InsufficientClearance &&
+                                     failure.status != Status::Capacity)) {
+                    throw;
+                }
+                end = index + (end - index) / 2;
+                --part;
+                continue;
+            }
+            const auto bytes = 2 * sizeof(Candidates) + input.ids.capacity() * sizeof(int) +
+                               input.packets.capacity() * sizeof(Bounds);
+            if (scene.options.explore_rays > 0 && cache.size() == cells.size() && bytes <= available) {
+                available -= bytes;
+                cache.push_back(std::move(input));
+            }
             first = cell.last;
             cells.push_back(std::move(cell));
         }
+        index = end;
     }
     return cells;
 }
@@ -131,10 +191,11 @@ inline double diameter(const SmoothUnionCell& cell) {
  * @return 面余量（米），非正表示不能严格包含保护段。
  */
 inline double clearance(const SmoothUnionCell& cell) {
-    double slack = infinity;
-    for (const auto& face : cell.faces) {
+    double slack = cell.protected_slack;
+    for (std::size_t index = 0; index < cell.faces.size(); ++index) {
+        const auto& face = cell.faces[index];
         const double worst = std::max(face.signedDistance(cell.first), face.signedDistance(cell.last));
-        slack = std::min(slack, -worst);
+        slack = std::min(slack, -worst - capMargin(cell, index));
     }
     return slack;
 }
@@ -143,12 +204,13 @@ inline double clearance(const SmoothUnionCell& cell) {
  * @brief 用保护段余量和当前并集带宽双重限制面平滑损失。
  * @param slack 正的保护段余量（米）。
  * @param blend 当前并集带宽（米）。
+ * @param faces 含六个框面在内的总面数。
  * @return 单元的紧支撑面带宽（米）。
  */
-inline double faceWidth(double slack, double blend) {
-    constexpr double slack_ratio = 0.72;
-    constexpr double blend_ratio = 4.7;
-    return std::min(slack_ratio * slack, blend_ratio * blend);
+inline double faceWidth(double slack, double blend, std::size_t faces) {
+    constexpr double slack_ratio = 0.82;
+    const double width = faces > 20 ? 0.075 : std::clamp(6 * blend, 0.32, 0.5);
+    return std::min(slack_ratio * slack, width);
 }
 
 /**
@@ -158,10 +220,10 @@ inline double faceWidth(double slack, double blend) {
  * @return 最终并集带宽（米）；无严格内核或超时则中断。
  */
 inline double tuneWidths(std::vector<SmoothUnionCell>& cells, const Deadline& deadline) {
-    constexpr double diameter_offset = 1.25;
-    constexpr double diameter_scale = 0.035;
-    constexpr double minimum_blend = 0.022;
-    constexpr double maximum_blend = 0.088;
+    constexpr double diameter_offset = 0.95;
+    constexpr double diameter_scale = 0.06;
+    constexpr double minimum_blend = 0.073;
+    constexpr double maximum_blend = 0.11;
     constexpr double slack_ratio = 0.55;
     std::vector<double> widths;
     for (const auto& cell : cells) {
@@ -171,13 +233,19 @@ inline double tuneWidths(std::vector<SmoothUnionCell>& cells, const Deadline& de
     const auto median = widths.begin() + widths.size() / 2;
     std::nth_element(widths.begin(), median, widths.end());
     double blend = std::clamp(diameter_scale * (*median - diameter_offset), minimum_blend, maximum_blend);
+    const auto dense = std::count_if(cells.begin(), cells.end(), [](const auto& cell) {
+        return cell.faces.size() > 20;
+    });
+    if (static_cast<std::size_t>(dense) > cells.size() / 2) {
+        blend = std::min(blend, 0.027);
+    }
 
     // 后续只减小并集损失，不回写前面已经选定的面带宽。
 
     for (auto& cell : cells) {
         const double slack = clearance(cell);
         blend = std::min(blend, slack_ratio * slack);
-        cell.face_width = faceWidth(slack, blend);
+        cell.face_width = faceWidth(slack, blend, cell.faces.size());
         if (!(cell.face_width > 0 && slack > coreMargin(cell, blend))) {
             throw Failure{Status::InsufficientClearance, "protected segment has no strict core"};
         }
@@ -186,24 +254,56 @@ inline double tuneWidths(std::vector<SmoothUnionCell>& cells, const Deadline& de
 }
 
 /**
+ * @brief 用离散方向估计辅助单元的新增覆盖，采样不作为障碍证书。
+ * @param cell 已完成裁面的视点单元。
+ * @param cells 全部主单元和已保留的辅助单元。
+ * @param deadline 本次生成时限。
+ * @return 离散方向中至少有一点明显扩展已知覆盖时为真。
+ */
+inline bool extends(const SmoothUnionCell& cell, const std::vector<SmoothUnionCell>& cells, Deadline& deadline) {
+    const double tolerance = std::min(cell.face_width / 4, 0.075);
+    for (int index = 0; index < 27; ++index) {
+        if (index == 13) {
+            continue;
+        }
+        const Vec3 direction(index % 3 - 1, index / 3 % 3 - 1, index / 9 - 1);
+        const double length = reach(cell, cell.first, direction, 0);
+        const Vec3 point = cell.first + 0.98 * length * direction;
+        const auto covers = [&](const auto& other) {
+            deadline.obstacle();
+            if (other.lowerBound(point) > tolerance) {
+                return false;
+            }
+            return std::all_of(other.faces.begin() + box_faces, other.faces.end(), [&](const auto& face) {
+                return face.signedDistance(point) <= tolerance;
+            });
+        };
+        if (std::none_of(cells.rbegin(), cells.rend(), covers)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
  * @brief 在主单元内核沿交错横向射线及长段轴向射线逐个构造辅助单元。
  * @param scene 有效地图和正的横向射线数。
  * @param[in,out] cells 已确定带宽的主单元和此前的辅助单元，向末尾追加新凸体。
  * @param index 从零开始的主单元序号。
  * @param blend 最终并集带宽（米）。
- * @param[in,out] active 供各视点复用的独占工作区。
+ * @param input 与主单元同框的原始候选。
+ * @param[in,out] work 供各视点复用的独占工作区。
  * @return 无返回值；短射线跳过，容量、时限或分离失败时中断。
  */
 inline void exploreCell(const Scene& scene, std::vector<SmoothUnionCell>& cells, std::size_t index,
-                        double blend, std::vector<Candidate>& active) {
+                        double blend, const Candidates& input, Workspace& work) {
     constexpr double vertical_tolerance = 0.01;
     constexpr double axial_length = 3.0;
     constexpr double phase_shift = 0.25;
     constexpr double eye_margin = 0.005;
     constexpr double minimum_reach = 0.44;
     constexpr double maximum_reach = 10.0;
-    constexpr double lateral_fraction = 0.83;
-    constexpr double axial_fraction = 0.86;
+    constexpr double eye_fraction = 0.86;
     constexpr double bridge_margin = 0.001;
     const Vec3 edge = cells[index].last - cells[index].first;
     const Vec3 tangent = edge.normalized();
@@ -213,13 +313,13 @@ inline void exploreCell(const Scene& scene, std::vector<SmoothUnionCell>& cells,
     }
     side.normalize();
     const Vec3 center = (cells[index].first + cells[index].last) / 2;
-    const double margin = coreMargin(cells[index], blend) + eye_margin;
+    const double margin = 2 * blend / 3 + eye_margin;
     const int rays = scene.options.explore_rays;
-    const int count = rays + (edge.norm() > axial_length ? 2 : 0);
+    const bool extended = edge.norm() > axial_length;
+    const int count = rays + (extended ? 2 : 0);
 
     // 切换相邻横向采样的相位；长段额外向前后两端观察。
 
-    const auto ids = candidates(scene, cells[index]);
     for (int ray = 0; ray < count; ++ray) {
         scene.deadline.check();
         Vec3 direction;
@@ -229,29 +329,50 @@ inline void exploreCell(const Scene& scene, std::vector<SmoothUnionCell>& cells,
         } else {
             direction = (ray == rays ? 1.0 : -1.0) * tangent;
         }
-        const double distance = std::min(maximum_reach, reach(cells[index], center, direction, margin));
+        const Vec3 origin = ray < rays && extended ? center + (ray % 2 ? 0.22 : -0.22) * edge : center;
+        const double distance = std::min(maximum_reach, reach(cells[index], origin, direction, margin));
         if (distance < minimum_reach) {
             continue;
         }
 
         // 同框只查一次宽相；逐个视点重新裁面，不跨扩容保留主单元引用。
 
-        const double fraction = ray < rays ? lateral_fraction : axial_fraction;
         SmoothUnionCell cell;
-        cell.first = center + fraction * distance * direction;
+        cell.first = origin + eye_fraction * distance * direction;
+        Jets faces;
+        const auto& parent = cells[index];
+        const auto cap = capField(parent, cell.first, parent.lowerBound(cell.first), faces);
+        if (cellField(parent, cell.first, cap, faces).value >= -margin) {
+            cell.first = origin + 0.64 * distance * direction;
+            const auto inner = capField(parent, cell.first, parent.lowerBound(cell.first), faces);
+            if (cellField(parent, cell.first, inner, faces).value >= -margin) {
+                continue;
+            }
+        }
         cell.last = cell.first;
         cell.lower = cells[index].lower;
         cell.upper = cells[index].upper;
-        inflate(scene, ids, cell, active);
-        const double slack = clearance(cell);
-        cell.face_width = faceWidth(slack, blend);
-        if (slack <= coreMargin(cell, blend) + bridge_margin) {
+        cell.cap_width = cells[index].cap_width;
+        inflate(scene, input, cell, work);
+        const auto eye = capField(cell, cell.first, cell.lowerBound(cell.first), faces);
+        cell.face_width = faceWidth(infinity, blend, cell.faces.size());
+        if (cellField(cell, cell.first, eye, faces).value >= -2 * blend / 3 - bridge_margin) {
+            const double slack = clearance(cell);
+            cell.face_width = faceWidth(slack, blend, cell.faces.size());
+            if (slack <= coreMargin(cell, blend) + bridge_margin) {
+                continue;
+            }
+        }
+        if (!input.ids.empty() && !extends(cell, cells, scene.deadline)) {
             continue;
         }
         if (cells.size() >= scene.options.max_cells) {
             throw Failure{Status::Capacity, "auxiliary cell capacity exceeded"};
         }
         cells.push_back(std::move(cell));
+        if (input.ids.empty()) {
+            break;
+        }
     }
 }
 
@@ -260,17 +381,23 @@ inline void exploreCell(const Scene& scene, std::vector<SmoothUnionCell>& cells,
  * @param scene 借用的世界地图、生成参数和预算。
  * @param blend 已确定的全局带宽（米）。
  * @param[in,out] cells 初始仅含主单元，成功时末尾追加同框辅助单元。
+ * @param cache 已保留的主单元候选前缀。
  * @return 每个主单元对应的辅助区间右开端点；容量、超时或裁面失败时中断。
  */
-inline std::vector<std::size_t> explore(const Scene& scene, double blend, std::vector<SmoothUnionCell>& cells) {
+inline std::vector<std::size_t> explore(const Scene& scene, double blend, std::vector<SmoothUnionCell>& cells,
+                                        const std::vector<Candidates>& cache) {
     const std::size_t primary = cells.size();
     std::vector<std::size_t> ends(primary, primary);
     if (scene.options.explore_rays == 0) {
         return ends;
     }
-    std::vector<Candidate> active;
+    Workspace work;
     for (std::size_t index = 0; index < primary; ++index) {
-        exploreCell(scene, cells, index, blend, active);
+        if (index < cache.size()) {
+            exploreCell(scene, cells, index, blend, cache[index], work);
+        } else {
+            exploreCell(scene, cells, index, blend, candidates(scene, cells[index]), work);
+        }
         ends[index] = cells.size();
     }
     return ends;
@@ -319,10 +446,12 @@ public:
             // 所有构造阶段均使用调用内对象，最后一次时限检查后再发布。
 
             SmoothUnionCorridor corridor;
-            corridor.cells_ = construction::primaryCells(scene, path, bounds);
+            std::vector<construction::Candidates> cache;
+            corridor.cells_ = construction::primaryCells(scene, path, bounds, cache);
             corridor.blend_ = construction::tuneWidths(corridor.cells_, deadline);
             corridor.spine_ = construction::guide(corridor.cells_, corridor.blend_, deadline);
-            corridor.auxiliary_ends_ = construction::explore(scene, corridor.blend_, corridor.cells_);
+            corridor.auxiliary_ends_ = construction::explore(scene, corridor.blend_, corridor.cells_, cache);
+            corridor.indexCells(deadline);
             deadline.check();
             auto& metrics = result.metrics;
             metrics.main_cells = corridor.primaryCellCount();

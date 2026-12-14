@@ -23,6 +23,10 @@ void checkSurface(const SmoothUnionCorridor& corridor, const mesh::Marker& surfa
     if (surface.type != mesh::Marker::TRIANGLE_LIST || points.empty() || points.size() % 3 != 0) {
         throw std::runtime_error("expected a nonempty triangle list");
     }
+    if (surface.colors.size() != points.size() || surface.colors.front() != surface.color ||
+        surface.colors.back() != surface.color) {
+        throw std::runtime_error("missing uniform vertex colors");
+    }
 
     using Vertex = std::array<double, 3>;
     std::map<std::pair<Vertex, Vertex>, std::array<int, 2>> edges;
@@ -98,6 +102,40 @@ void thinCorridor() {
 }
 
 /**
+ * @brief 用细长折线强制切换稠密和稀疏缓存，核对顶点、接缝及圆角处的插值残差。
+ * @return 无返回值；不同缓存的三角面不一致或精度不足时抛出异常。
+ */
+void latticeModes() {
+    SmoothUnionOptions options;
+    options.local_range = 0.5;
+    options.explore_rays = 0;
+    const Bounds bounds{Vec3::Constant(-8), Vec3::Constant(8)};
+    const std::vector<Vec3> seed{{-3, -3, -3}, {-3, 3, -3}, {3, 3, -3}, {3, 3, 3}};
+    const auto result = SmoothUnionGenerator(options).generate(seed, ObstacleIndex({}), bounds);
+    if (!result) {
+        throw std::runtime_error(result.message);
+    }
+    const auto& corridor = result.corridor;
+    const auto dense = mesh::extract(corridor);
+    mesh::Budget budget;
+    budget.max_samples = 12000;
+    const auto sparse = mesh::extract(corridor, budget);
+    if (dense.points != sparse.points) {
+        throw std::runtime_error("lattice cache changed the surface");
+    }
+    checkSurface(corridor, sparse);
+    std::size_t accurate = 0;
+    for (const auto& point : sparse.points) {
+        if (std::abs(corridor.query({point.x, point.y, point.z}).value) <= 0.001) {
+            ++accurate;
+        }
+    }
+    if (accurate < 0.99 * sparse.points.size()) {
+        throw std::runtime_error("too many inaccurate zero crossings");
+    }
+}
+
+/**
  * @brief 用重叠大框验证预检降采样，逐项压低限额并要求受控失败。
  * @return 无返回值；未降采样、超限返回部分网格或未超时均抛出异常。
  */
@@ -168,6 +206,45 @@ void gridOverflow() {
     }
 }
 
+/** @brief 验证任意网格原点负索引不越界，且极窄受阻通道仍能提取非空等值面。 */
+void negativeOriginAndPinchedChannel() {
+    {
+        SmoothUnionOptions options;
+        options.local_range = 1.0;
+        options.explore_rays = 0;
+        const auto result = SmoothUnionGenerator(options).generate(
+            {{-1, 0, 0}, {1, 0, 0}}, ObstacleIndex::fromPoints({}), {{-5, -5, -5}, {5, 5, 5}});
+        if (!result) {
+            throw std::runtime_error(result.message);
+        }
+        std::vector<mesh::GridBox> boxes;
+        const auto start = mesh::Clock::now();
+        const auto estimate = mesh::planGrid(result.corridor, Vec3::Zero(), 0.25, {}, start, boxes);
+        if (estimate == 0) {
+            throw std::runtime_error("unexpected zero estimate for centered origin");
+        }
+        const auto surface = mesh::extractGrid(result.corridor, Vec3::Zero(), 0.25, boxes, estimate, {}, start);
+        if (surface.points.empty()) {
+            throw std::runtime_error("empty mesh for negative grid indices");
+        }
+    }
+    {
+        SmoothUnionOptions options;
+        options.local_range = 0.84;
+        options.explore_rays = 0;
+        const auto map = ObstacleIndex::fromPoints({{0, 0.26, 0}, {0, -0.26, 0}});
+        const auto result = SmoothUnionGenerator(options).generate(
+            {{-1, 0, 0}, {1, 0, 0}}, map, {{-5, -5, -5}, {5, 5, 5}});
+        if (!result) {
+            throw std::runtime_error(result.message);
+        }
+        const auto surface = mesh::extract(result.corridor);
+        if (surface.points.empty()) {
+            throw std::runtime_error("empty mesh on narrow pinched channel");
+        }
+    }
+}
+
 } // namespace
 
 /**
@@ -184,7 +261,9 @@ int main() {
     }
     checkSurface(result.corridor, mesh::extract(result.corridor));
     thinCorridor();
+    latticeModes();
     extractionLimits();
     gridOverflow();
+    negativeOriginAndPinchedChannel();
     return 0;
 }
