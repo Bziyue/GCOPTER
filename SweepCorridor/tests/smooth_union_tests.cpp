@@ -1,0 +1,401 @@
+#include <SweepCorridor/SmoothUnion.hpp>
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+
+/**
+ * @brief 链接另一翻译单元中的相同公开接口。
+ * @return 独立生成及审计成功时为真。
+ */
+bool smoothUnionOdr();
+
+namespace {
+
+namespace sc = SweepCorridor;
+using sc::FieldJet;
+using sc::SmoothUnionCorridor;
+using sc::SmoothUnionGenerator;
+using sc::SmoothUnionOptions;
+using sc::Vec3;
+using Path = std::vector<Vec3>;
+
+/**
+ * @brief 不排序、不剪枝，长双精度二分单纯形归一化方程并代回原目标。
+ * @param jets 完整的非空面或单元微分列表，场值以米计。
+ * @param width 正的正则化带宽（米）。
+ * @param minimum 为真表示并集层，否则为面层。
+ * @return 参考值（米）及对所有世界梯度加权的参考梯度。
+ */
+FieldJet referenceEnvelope(const std::vector<FieldJet>& jets, long double width, bool minimum) {
+    const long double sign = minimum ? -1 : 1;
+    long double peak = sign * jets.front().value;
+    for (const auto& jet : jets) {
+        peak = std::max(peak, sign * jet.value);
+    }
+    const auto root = [&](const FieldJet& jet, long double threshold) {
+        return std::max(0.0L, threshold + (sign * jet.value - peak) / width);
+    };
+
+    // 不使用正式库的二次方程根和活动集，独立求所有权重。
+
+    long double lower = 0;
+    long double upper = 1;
+    for (int step = 0; step < std::numeric_limits<long double>::digits; ++step) {
+        const long double middle = (lower + upper) / 2;
+        long double total = 0;
+        for (const auto& jet : jets) {
+            const long double factor = root(jet, middle);
+            total += factor * factor;
+        }
+        if (total > 1) {
+            upper = middle;
+        } else {
+            lower = middle;
+        }
+    }
+
+    // 直接计算带 3/2 次幂的加权目标，不复用闭式场值表达式。
+
+    long double value = 0;
+    long double moment = 0;
+    using Precise = Eigen::Matrix<long double, 3, 1>;
+    Precise gradient = Precise::Zero();
+    for (const auto& jet : jets) {
+        const long double factor = root(jet, (lower + upper) / 2);
+        const long double weight = factor * factor;
+        value += weight * jet.value;
+        gradient += weight * jet.gradient.cast<long double>();
+        moment += weight * factor;
+    }
+    value += 2 * width / 3 * (minimum ? moment : 1 - moment);
+    return {static_cast<double>(value), gradient.cast<double>()};
+}
+
+/**
+ * @brief 穷举每个单元的全部面，独立复核两层正则化和零权重剪枝。
+ * @param corridor 非空的正式走廊。
+ * @param point 有限世界点（米）。
+ * @return 参考场值（米）和世界梯度。
+ */
+FieldJet bruteForce(const SmoothUnionCorridor& corridor, const Vec3& point) {
+    std::vector<FieldJet> cells;
+    for (const auto& cell : corridor.cells()) {
+        std::vector<FieldJet> faces;
+        for (const auto& face : cell.faces) {
+            faces.push_back({face.normal.dot(point) - face.bound, face.normal});
+        }
+        cells.push_back(referenceEnvelope(faces, cell.face_width, false));
+    }
+    auto reference = referenceEnvelope(cells, corridor.blendWidth(), true);
+    reference.value += corridor.inset();
+    return reference;
+}
+
+/**
+ * @brief 同时核验解析场值、梯度、内外判定与中心差分。
+ * @param corridor 非空的正式走廊。
+ * @param point 有限世界点（米），所测点的解析梯度非零。
+ * @return 中心差分相对误差；全量值或梯度误差达到 1e-14 则断言失败。
+ */
+double checkJet(const SmoothUnionCorridor& corridor, const Vec3& point) {
+    const auto actual = corridor.query(point);
+    const auto expected = bruteForce(corridor, point);
+    constexpr double tolerance = 1e-14;
+    assert(std::abs(actual.value - expected.value) < tolerance);
+    assert((actual.gradient - expected.gradient).norm() < tolerance);
+    assert(corridor.contains(point) == (actual.value <= 0));
+
+    // 对公开场本身做世界坐标中心差分。
+
+    constexpr double step = 1e-6;
+    Vec3 numeric;
+    for (int axis = 0; axis < point.size(); ++axis) {
+        const Vec3 shift = step * Vec3::Unit(axis);
+        numeric[axis] = (corridor.query(point + shift).value - corridor.query(point - shift).value) / (2 * step);
+    }
+    const double scale = std::max(actual.gradient.norm(), numeric.norm());
+    assert(scale > 0 && numeric.allFinite());
+    return (numeric - actual.gradient).norm() / scale;
+}
+
+/**
+ * @brief 检查原始地图的生成、证书、统计、导出框和整段引导线内核。
+ * @param map 具有非空候选的世界实体索引。
+ * @param world 有限世界框（米）。
+ * @return 非空走廊，任一证书或几何约束不符时断言失败。
+ */
+SmoothUnionCorridor checkMap(const sc::ObstacleIndex& map, const sc::Bounds& world) {
+    const Path path{{-2, 0, 0}, {2, 0, 0}, {2, 2, 0}};
+    const auto result = SmoothUnionGenerator().generate(path, map, world);
+    assert(result && sc::auditSmoothUnion(result.corridor, map, world, {}));
+    const auto& corridor = result.corridor;
+    const auto& metrics = result.metrics;
+    assert(metrics.main_cells == path.size() - 1 && metrics.auxiliary_cells > 0);
+    assert(metrics.main_cells == corridor.primaryCellCount());
+    assert(metrics.main_cells + metrics.auxiliary_cells == corridor.cellCount());
+    assert(metrics.total_faces == corridor.totalFaces() && metrics.max_cell_faces > 6);
+    assert(metrics.blend_width == corridor.blendWidth() && metrics.total_ms > 0);
+    const auto box = corridor.bounds();
+
+    // 两端和四个控制点均须位于同一凸恢复场内核，节点两侧导数相同。
+
+    for (std::size_t index = 0; index < corridor.cellCount(); ++index) {
+        const auto& cell = corridor.cells()[index];
+        assert((box.lower.array() <= cell.lower.array()).all());
+        assert((box.upper.array() >= cell.upper.array()).all());
+        assert(cell.is_primary == (index < metrics.main_cells));
+        const int witness = static_cast<int>(index);
+        assert(corridor.repairField(witness, cell.first).value < 0);
+        assert(corridor.repairField(witness, cell.last).value < 0);
+        if (!cell.is_primary) {
+            assert(cell.first == cell.last);
+            continue;
+        }
+        const auto& curve = corridor.spine()[index];
+        for (const auto& point : curve) {
+            assert(corridor.repairField(witness, point).value < 0);
+        }
+        if (index > 0) {
+            const auto& previous = corridor.spine()[index - 1];
+            assert(previous.back() == curve.front());
+            assert(((previous[3] - previous[2]) - (curve[1] - curve[0])).norm() < 1e-12);
+        }
+    }
+
+    // 改变审计输入而不重新生成，防止复用旧见证或忽略世界界。
+
+    const auto blocked = sc::ObstacleIndex::fromPoints({path.front()});
+    assert(!sc::auditSmoothUnion(corridor, blocked, world, {}));
+    assert(!sc::auditSmoothUnion(corridor, map, box, {}));
+    return corridor;
+}
+
+/**
+ * @brief 验证不同体素半宽、零半径点和非等半径球，包含外接球误报场景。
+ * @param world 有限世界框（米）。
+ * @return 无返回值；相交实体审计通过或合法地图构造失败均触发断言。
+ */
+void maps(const sc::Bounds& world) {
+    const Path centers{{0, 0.39, 0}, {0.4, -0.65, 0.55}, {2.6, 0.3, 0.4}};
+    const auto small = sc::ObstacleIndex::fromOccupiedVoxels(centers, 0.20);
+    const auto large = sc::ObstacleIndex::fromOccupiedVoxels(centers, 0.25);
+    const auto small_corridor = checkMap(small, world);
+    assert(!sc::auditSmoothUnion(small_corridor, large, world, {}));
+    const auto corridor = checkMap(large, world);
+    checkMap(sc::ObstacleIndex::fromPoints(centers), world);
+    const sc::ObstacleIndex spheres({{{0, 0.7, 0}, 0.05}, {{0, 0.8, 0}, 0.34}, {{1, -1, 0.8}, 0.6}});
+    checkMap(spheres, world);
+    const sc::ObstacleIndex changed({{{0, 0.39, 0}, 0.16}});
+    assert(!sc::auditSmoothUnion(corridor, changed, world, {}));
+
+    // 多单元障碍场内外均与不剪枝的长双精度参考比较。
+
+    for (int index = -12; index <= 12; ++index) {
+        const Vec3 point(0.43 * index, 0.31 * index, std::sin(index + 0.3));
+        assert(checkJet(corridor, point) < 1e-7);
+    }
+}
+
+/**
+ * @brief 构造可定位的面切换、单元切换和两相向面外部驻点。
+ * @param world 不截断测试局部框的世界边界（米）。
+ * @return 最大中心差分相对误差；驻点无法以固定见证恢复时断言失败。
+ */
+double derivativesAndRepair(const sc::Bounds& world) {
+    SmoothUnionOptions options;
+    options.local_range = 1;
+    options.explore_rays = 0;
+    const SmoothUnionGenerator generator(options);
+    const sc::ObstacleIndex empty({});
+    const auto straight = generator.generate({{-1, 0, 0}, {1, 0, 0}}, empty, world);
+    assert(straight && straight.corridor.cellCount() == 1);
+    const auto& box = straight.corridor;
+    const double width = box.cells().front().face_width;
+    const double boundary = options.local_range - 2 * box.blendWidth() / 3 - box.inset();
+    assert(std::abs(box.query({0, boundary, 0}).value) < 1e-14);
+    assert(box.contains({0, 0.8, 0}) && !box.contains({0, 1.4, 0}));
+    double worst = 0;
+    for (const auto& point : Path{{0, 0.8, 0}, {0, boundary, 0}, {0, 1.4, 0},
+                                  {0, 0.8, 0.8}, {0, 0.8, 0.8 - width}, {2.2, 1.2, 1.2}}) {
+        worst = std::max(worst, checkJet(box, point));
+    }
+
+    // U 形路径在下方留下两面相向的缝；连接段在此权重严格为零。
+
+    const Path seed{{-2, -2, 0}, {-2, 2, 0}, {2, 2, 0}, {2, -2, 0}};
+    const auto result = generator.generate(seed, empty, world);
+    assert(result && result.corridor.cellCount() == 3);
+    const auto& corridor = result.corridor;
+    const double transition = corridor.blendWidth() / 2;
+    for (double offset : {-transition, transition / 2, transition, transition * 2}) {
+        worst = std::max(worst, checkJet(corridor, {offset, -1.5, 0}));
+    }
+    Vec3 point(0, -1.5, 0);
+    const auto stationary = corridor.query(point);
+    assert(stationary.value > 0 && stationary.gradient.norm() < 1e-14);
+    const int witness = corridor.witnessCell(point);
+    assert(witness == 0);
+    const auto repair_jet = corridor.repairField(witness, point);
+    assert(std::abs(repair_jet.value - (1 + 2 * corridor.blendWidth() / 3 + corridor.inset())) < 1e-14);
+    assert(repair_jet.gradient == Vec3::UnitX());
+
+    // 固定一个凸见证，沿其解析梯度恢复，不再使用相互抵消的并集梯度。
+
+    constexpr double overshoot = 1e-7;
+    for (int step = 0; step < 32 && !corridor.contains(point); ++step) {
+        const auto repair = corridor.repairField(witness, point);
+        assert(repair.value > 0 && repair.gradient.squaredNorm() > 0);
+        point -= (repair.value + overshoot) * repair.gradient / repair.gradient.squaredNorm();
+    }
+    assert(corridor.contains(point));
+    assert(corridor.repairField(witness, point).value <= 0);
+    return worst;
+}
+
+/**
+ * @brief 验证参数边界、非法种子、碰撞、资源失败及失败走廊的对外语义。
+ * @param world 有效世界框（米）。
+ * @return 无返回值；状态错误或部分发布时断言失败。
+ */
+void failures(const sc::Bounds& world) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double infinity = std::numeric_limits<double>::infinity();
+    const sc::ObstacleIndex empty({});
+    const Path seed{{-1, 0, 0}, {1, 0, 0}};
+    using Options = SmoothUnionOptions;
+    assert(Options{}.isValid());
+    for (auto field : {&Options::budget_ms, &Options::local_progress, &Options::local_range,
+                       &Options::robot_radius, &Options::safety_margin, &Options::certificate_margin}) {
+        Options options;
+        for (double value : {-1.0, nan, infinity}) {
+            options.*field = value;
+            assert(!options.isValid());
+        }
+        options.*field = 0;
+        const bool margin = field == &Options::robot_radius || field == &Options::safety_margin ||
+                            field == &Options::certificate_margin;
+        assert(options.isValid() == margin);
+    }
+    Options options;
+    options.explore_rays = -1;
+    assert(!options.isValid());
+    options.explore_rays = std::numeric_limits<int>::max();
+    assert(!options.isValid());
+    options = {};
+    options.robot_radius = std::numeric_limits<double>::max();
+    options.safety_margin = options.robot_radius;
+    assert(!options.isValid());
+    options = {};
+    options.max_faces_per_cell = 5;
+    assert(!options.isValid());
+    options = {};
+    options.max_cells = 0;
+    assert(!options.isValid());
+    const auto invalid = SmoothUnionGenerator(options).generate(seed, empty, world);
+    assert(!invalid && invalid.status == sc::Status::InvalidInput && !invalid.message.empty());
+    assert(invalid.corridor.empty() && invalid.corridor.witnessCell(Vec3::Zero()) == -1);
+    assert(!invalid.corridor.contains(Vec3::Zero()));
+    assert(!sc::auditSmoothUnion(invalid.corridor, empty, world, {}));
+    try {
+        invalid.corridor.repairField(-1, Vec3::Zero());
+        assert(false);
+    } catch (const std::out_of_range&) {
+    }
+
+    // 输入错误与实体碰撞分开报告，闭线段中间碰撞不能只靠端点查出。
+
+    const SmoothUnionGenerator generator;
+    for (const Path& path : {Path{}, Path{{0, 0, 0}}, Path{{0, 0, 0}, {0, 0, 0}}, Path{{nan, 0, 0}, {1, 0, 0}}}) {
+        assert(generator.generate(path, empty, world).status == sc::Status::InvalidInput);
+    }
+    assert(generator.generate(seed, empty, {world.upper, world.lower}).status == sc::Status::InvalidInput);
+    const sc::Bounds tight{{-1.2, -5, -5}, {5, 5, 5}};
+    assert(generator.generate(seed, empty, tight).status == sc::Status::InsufficientClearance);
+    const auto points = sc::ObstacleIndex::fromPoints({{0, 0.2, 0}});
+    const auto voxels = sc::ObstacleIndex::fromOccupiedVoxels({{0, 0.36, 0}}, 0.25);
+    const sc::ObstacleIndex spheres({{{0, 0.6, 0}, 0.4}});
+    for (const auto* map : {&points, &voxels, &spheres}) {
+        assert(generator.generate(seed, *map, world).status == sc::Status::SeedCollision);
+    }
+    const auto close = sc::ObstacleIndex::fromPoints({{0, 0.251, 0}});
+    assert(generator.generate(seed, close, world).status == sc::Status::InsufficientClearance);
+
+    // 资源失败不应发布已完成的前缀。
+
+    options = {};
+    options.budget_ms = 1e-12;
+    assert(SmoothUnionGenerator(options).generate(seed, empty, world).status == sc::Status::Timeout);
+    options = {};
+    options.max_cells = 1;
+    const auto limited = SmoothUnionGenerator(options).generate(seed, empty, world);
+    assert(limited.status == sc::Status::Capacity && limited.corridor.empty());
+    options.local_progress = 1;
+    assert(SmoothUnionGenerator(options).generate(seed, empty, world).status == sc::Status::Capacity);
+    options = {};
+    options.max_faces_per_cell = 6;
+    const auto wall = sc::ObstacleIndex::fromPoints({{0, 1, 0}});
+    assert(SmoothUnionGenerator(options).generate(seed, wall, world).status == sc::Status::Capacity);
+}
+
+/**
+ * @brief 覆盖直段拆分、竖直反平行折返和超过原型固定数组的活动集。
+ * @param world 有效世界框（米）。
+ * @return 无返回值；退化切向、容量或非有限求值问题触发断言。
+ */
+void edgeCases(const sc::Bounds& world) {
+    const sc::ObstacleIndex empty({});
+    const auto straight = SmoothUnionGenerator().generate({{-8, 0, 0}, {8, 0, 0}}, empty, world);
+    assert(straight && straight.corridor.primaryCellCount() == 3);
+    const Vec3 invalid = Vec3::Constant(std::numeric_limits<double>::quiet_NaN());
+    assert(!straight.corridor.contains(invalid) && straight.corridor.witnessCell(invalid) == -1);
+    const Path reversal{{0, 0, -1}, {0, 0, 1}, {0, 0, 1}, {0, 0, -1}};
+    const auto result = SmoothUnionGenerator().generate(reversal, empty, world);
+    assert(result && result.corridor.primaryCellCount() == 2);
+    assert(sc::auditSmoothUnion(result.corridor, empty, world, {}));
+    assert(result.corridor.contains(reversal[1]));
+
+    // 反复走同一直段使所有单元同时激活；圆周点使单体内所有障碍面同时激活。
+
+    constexpr std::size_t count = 520;
+    SmoothUnionOptions options;
+    options.explore_rays = 0;
+    options.max_cells = count;
+    options.max_faces_per_cell = count + 6;
+    const SmoothUnionGenerator generator(options);
+    Path path{{-1, 0, 0}};
+    Path ring;
+    for (std::size_t index = 0; index < count; ++index) {
+        path.emplace_back(-path.back().x(), 0, 0);
+        const double angle = 2 * std::acos(-1.0) * index / count;
+        ring.emplace_back(0, std::cos(angle), std::sin(angle));
+    }
+    const auto repeated = generator.generate(path, empty, world);
+    assert(repeated && repeated.corridor.cellCount() == count);
+    assert(repeated.corridor.contains(Vec3::Zero()));
+    const auto cloud = sc::ObstacleIndex::fromPoints(ring);
+    const auto cylinder = generator.generate({path[0], path[1]}, cloud, world);
+    assert(cylinder && cylinder.corridor.totalFaces() == count + 6);
+    assert(cylinder.corridor.contains(Vec3::Zero()));
+    assert(sc::auditSmoothUnion(cylinder.corridor, cloud, world, options));
+}
+
+} // namespace
+
+/**
+ * @brief 运行平滑并集的几何、数值及安装前跨单元回归。
+ * @return 全部断言通过时返回零。
+ */
+int main() {
+    assert(smoothUnionOdr());
+    const sc::Bounds world{Vec3::Constant(-10), Vec3::Constant(10)};
+    failures(world);
+    maps(world);
+    edgeCases(world);
+    const double error = derivativesAndRepair(world);
+    assert(error < 1e-7);
+    std::cout << "Maximum switch/repair fixture relative gradient error: " << error << '\n';
+    return 0;
+}

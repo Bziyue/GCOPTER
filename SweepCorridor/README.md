@@ -1,6 +1,8 @@
-# SweepCorridor：H3 三次 Hermite 走廊
+# SweepCorridor：H3 三次 Hermite 走廊与平滑并集场
 
 `SweepCorridor` 是仅依赖 Eigen 3.3+ 的 C++17 头文件库。`Generator` 根据无碰撞的种子折线、障碍索引和世界边界生成分段三次的椭圆扫掠走廊，不需要先生成多面体。输出是几何域，不是带时间和动力学约束的轨迹。
+
+需要直接在世界坐标查询内外与梯度时，可独立包含 `SweepCorridor/SmoothUnion.hpp` 使用方案 W。两种接口共用地图、边界和状态类型，彼此不调用对方的生成器。
 
 ## 构建与安装
 
@@ -21,7 +23,7 @@ find_package(SweepCorridor REQUIRED)
 target_link_libraries(my_target PRIVATE SweepCorridor::SweepCorridor)
 ```
 
-## 生成与查询
+## H3 生成与查询
 
 完整可运行示例见 [examples/basic.cpp](examples/basic.cpp)。长度单位为米，时间预算单位为毫秒。障碍索引可复用，障碍和种子必须位于同一坐标系。
 
@@ -58,6 +60,31 @@ if (result && sc::certify(result.corridor, result.support_planes).safe()) {
 全局膨胀保留六维节点；局部联合步另释放两个截面法向分量和九维共享导数。节点截面为 `M = F S + n τᵀ`，对称矩阵 `S` 保持正定，实际半轴界按 `MᵀM` 复核。自由端面的法向随实际截面转动。压力与面积余量共同选择换面段，更新仍需满足相邻段完整支撑、锚点及连续证书。半轴界针对节点，不是对段内所有截面的独立区间证明。
 
 `certify(corridor, planes)` 对导出几何和给定支撑平面复核连续支撑与全截面逐点 Jacobian 相对裕量。与生成器一致的复核方式是 `certify(corridor, planes, seed_length)`：种子折线弧长为正时，额外要求中心沿截面单位法向的推进速度（每单位归一化参数）大于该弧长的 2%。两种调用均不重建原始障碍覆盖，也不证明全局无自交。
+
+## 平滑并集场（W）
+
+```cpp
+#include <SweepCorridor/SmoothUnion.hpp>
+
+namespace sc = SweepCorridor;
+const auto map = sc::ObstacleIndex::fromOccupiedVoxels({{0, 2, 0}}, 0.25);
+const sc::Bounds world{{-10, -10, -10}, {10, 10, 10}};
+const std::vector<sc::Vec3> seed{{-3, 0, 0}, {0, 0.5, 0}, {3, 1, 0}};
+const sc::SmoothUnionOptions options;
+const auto result = sc::SmoothUnionGenerator(options).generate(seed, map, world);
+if (result && sc::auditSmoothUnion(result.corridor, map, world, options)) {
+    const auto& corridor = result.corridor;
+    const sc::FieldJet jet = corridor.query(seed.front());
+    const bool inside = corridor.contains(seed.front());  // 等价于 jet.value <= 0
+    const auto& curves = corridor.spine();
+}
+```
+
+`generate` 接受任意合法分辨率的实心体素、`fromPoints` 点云或 `ObstacleIndex(std::vector<Sphere>)` 球集。默认机体半径、安全距离、证书裕量分别为 0.2、0.05、0.002 米。主单元按 7 米推进、各侧扩展 3 米；`explore_rays` 默认 4，设为 0 禁用辅助视点。`max_cells` 和 `max_faces_per_cell` 默认均为 512，可调大。超时（默认 1000 毫秒）、碰撞或超出容量时检查 `status` 和 `message`，失败走廊为空。`metrics` 记录生成耗时、主辅数量、面数和融合带宽。
+
+`cells()` 先列出沿种子的主单元，再列出从同框视点重新裁面的辅助单元。`bounds()` 返回这些局部框的世界包围盒。`auditSmoothUnion` 独立查询原始地图，逐单元检查世界净空及每个候选实体是否能由**同一个面**完整隔开。`spine()` 每个主单元给出四个三次 Bézier 控制点，按每段局部参数 `[0, 1]` 拼接为 C¹ 引导线；它不参与场求值，也不保证折返处速度非零。
+
+`query(x)` 返回紧支撑 C² 场值（米）与世界梯度，无须进度提示。非正区域严格内接认证凸体的并集，场值不是欧氏有符号距离。外部梯度可能相消：此时用 `witnessCell(x)` 选定并**固定**单元 `i`，沿 `repairField(i, x)` 的负梯度恢复。该凸场为 `H_i = f_i + 2 * blendWidth() / 3 + inset()`，`H_i <= 0` 保证 `contains(x)`。空走廊或非有限点的见证为 `-1`，非法编号传给 `repairField` 会抛出 `std::out_of_range`。
 
 ## 基准与冻结回归
 
