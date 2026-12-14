@@ -28,6 +28,39 @@ void coverLimits() {
     }
 }
 
+void manySupportIntervals() {
+    constexpr int count = 65536;
+    const auto model = h3::Model::fromSeed(seed, 1, .4, 0);
+    const sc::Vec3 normal = sc::Vec3::UnitX();
+    std::vector<sc::SupportPlane> cover{{0, .5, .5, normal, 4}};
+    cover.reserve(6 * count + 3);
+    for (int index = 0; index < count; ++index) {
+        const double begin = double(index) / count, end = double(index + 1) / count;
+        for (int axis = 0; axis < 3; ++axis) {
+            cover.push_back({0, begin, end, sc::Vec3::Unit(axis), 3});
+            cover.push_back({0, begin, end, -sc::Vec3::Unit(axis), 3});
+        }
+    }
+    cover.push_back({0, .5, .5, normal, 2});
+    cover.push_back({1, 0, 1, normal, 5});
+    h3::GroupBuildMetrics interrupted;
+    const cubic::Deadline expired(1, cubic::Clock::now() - std::chrono::seconds(1));
+    try {
+        h3::buildSupportGroups(model, cover, interrupted, nullptr, &expired);
+        assert(false);
+    } catch (const cubic::DeadlineExceeded&) {
+        assert(interrupted.misses < count);
+    }
+    h3::GroupBuildMetrics metrics;
+    const cubic::Deadline deadline(5000);
+    const auto data = h3::buildSupportGroups(model, cover, metrics, nullptr, &deadline);
+    deadline.check();
+    assert(metrics.misses == count + 2 && metrics.hits == 5 * count + 1);
+    assert(metrics.reuses == 20 * count + 1 && data->groups.size() == 3 * count + 4);
+    const auto& midpoint = data->groups.front().supports;
+    assert(midpoint.size() == 6 && midpoint.back().normal == normal && midpoint.back().bound == 2);
+}
+
 /** @brief 零净空时拦截投影有舍入误差的共线点，不拦截明确分离的点。 */
 void closedSegment() {
     const auto points = sc::ObstacleIndex::fromPoints({{15, 0, 0}});
@@ -40,6 +73,32 @@ void closedSegment() {
     options.robot_radius = 0;
     options.safety_margin = 0;
     assert(sc::Generator(options).generate({start, end}, points, bounds).status == sc::Status::SeedCollision);
+}
+
+void largeDistances() {
+    const sc::Vec3 origin = sc::Vec3::Zero();
+    const sc::ObstacleIndex sphere({{{1e200, 0, 0}, 1e200}});
+    assert(sphere.pointDistance(0, origin) == 0);
+    assert(sphere.nearestDistance(origin, 1) == 0);
+    const auto voxels = sc::ObstacleIndex::fromOccupiedVoxels({{3e200, 4e200, 0}}, 2);
+    assert(std::abs(voxels.pointDistance(0, origin) / 5e200 - 1) < 1e-14);
+    assert(std::abs(voxels.nearestDistance(origin, 6e200) / 5e200 - 1) < 1e-14);
+}
+
+void smallSupportAtLargeOffset() {
+    constexpr double bound = 0x1p30, radius = 0x1p-24;
+    const sc::Vec3 normal = sc::Vec3::UnitX();
+    cubic::Curve<3, h3::V9> curve;
+    for (int index = 0; index < 4; ++index) {
+        curve[index] << bound - index, 0, 0, radius, 1, 0, 0, 0, -1;
+    }
+    for (int side = 0; side < 2; ++side) {
+        cubic::Certificate report;
+        assert(cubic::supportBound<3>(curve, normal, bound) == radius);
+        assert(!cubic::supportCertificate<3>(curve, normal, bound, 9, report));
+        assert(report.support_depth == 0 && report.support_residual == radius);
+        std::reverse(curve.begin(), curve.end());
+    }
 }
 
 /** @brief 超长有限预算应可生成；非法段号、平面、区间或推进长度必须拒绝。 */
@@ -168,9 +227,7 @@ void tiltedCertificates() {
         bool regular = true;
         for (int span = patch.patch.begin; span < patch.patch.end; ++span) {
             const auto local = patch.curve(span, delta);
-            for (std::size_t index = 0; index < local.size(); ++index) {
-                assert((local[index] - rebuilt.curve(span)[index]).norm() < 1e-14);
-            }
+            assert(local == rebuilt.curve(span));
             cubic::Certificate certificate;
             const double width = rebuilt.breaks[span + 1] - rebuilt.breaks[span];
             regular &= cubic::jacobianCertificate<3>(local, certificate, requirement.onSpan(width));
@@ -178,6 +235,48 @@ void tiltedCertificates() {
         assert(regular == (inclination == regularTilt));
         assert(regular == cubic::certify(rebuilt, {}, options.certificate_depth, requirement).safe());
     }
+}
+
+void jointTrialRounding() {
+    constexpr double origin = 0x1p52;
+    const sc::Options options;
+    auto model = h3::Model::fromSeed({{origin, 0, 0}, {origin + 8, 0, 0}}, 2, .4, 0);
+    const h3::JointPatch patch(model, model.geometry(), 2, 8, options, 1., {});
+    h3::JointVector delta = h3::JointVector::Zero();
+    delta[h3::jointNodeSize] = -.25;
+    model.jets[2] += patch.patch.scale * delta.tail<h3::worldSize>();
+    const auto rebuilt = model.geometry();
+    for (int span : {1, 2}) {
+        const auto local = patch.curve(span, delta);
+        assert(local == rebuilt.curve(span));
+        cubic::Certificate report;
+        assert(!cubic::jacobianCertificate<3>(local, report));
+    }
+}
+
+void tinyStepPrediction() {
+    const sc::Options options;
+    const h3::OptimizerSettings settings;
+    auto model = h3::Model::fromSeed(seed, .5, .4, 0);
+    model.tilts.assign(model.basis.count, Eigen::Vector2d::Zero());
+    auto geometry = model.geometry();
+    const h3::JointPatch patch(model, geometry, 2, 2, options, settings.jointBending(), {});
+    std::array<h3::Anchor, 2> anchors;
+    anchors[1].u = 1;
+    assert(std::isfinite(h3::anchorObjective(model, model.x, anchors, 1.)));
+    h3::JetMetrics metrics;
+    const double volume = h3::sweptVolume(model, model.x);
+    constexpr double mu = 1e-5;
+    h3::JointSweep sweep{model, geometry, anchors, volume, 0, 0, mu, settings, settings.regularity(2),
+                         metrics, nullptr};
+    h3::JointVector movement = h3::JointVector::Zero(), gradient;
+    const h3::JointVector step = 1e5 * h3::JointVector::Unit(h3::radiusXX);
+    assert(std::isfinite(patch.objective(movement, volume, mu, &gradient)));
+    double fraction = 0x1p-19;
+    const double limit = patch.prepareLine(movement, step, volume, mu).barrier.step;
+    assert(limit >= 1e-10 && limit * fraction < 1e-10 && gradient.dot(step) < 0);
+    assert(sweep.searchNode(patch, movement, step, gradient.dot(step), 0, fraction));
+    assert(movement[h3::radiusXX] == limit * step[h3::radiusXX]);
 }
 
 /** @brief 对两个转动端面逐分量检查三重积微分、度量投影及试探后真实间隙。 */
@@ -238,6 +337,42 @@ void reversedSeed() {
     }
 }
 
+void subdividedReversal() {
+    const sc::Vec3 start(-4, 0, 0), shortEdge(-1. / 1024, 0, 0), corner(0, 0, 0);
+    const std::vector<sc::Vec3> split{start, shortEdge, corner, shortEdge, start};
+    const auto original = h3::Model::fromSeed({start, corner, start}, .4, .04, 1.5);
+    const auto refined = h3::Model::fromSeed(split, .4, .04, 1.5);
+    for (int node = 0; node < original.basis.count; ++node) {
+        assert((original.reference[node] - refined.reference[node]).norm() < 1e-13);
+        assert((original.frames[node] - refined.frames[node]).norm() < 1e-13);
+    }
+    const auto result = sc::Generator().generate(split, empty_map, bounds);
+    assert(result && sc::certify(result.corridor, result.support_planes, 8).safe());
+}
+
+void finalNodeChecks() {
+    sc::Options options;
+    options.max_radius = .42;
+    const h3::OptimizerSettings settings;
+    cubic::Deadline deadline(10000);
+    h3::Result result;
+    const h3::GenerationContext context{seed, empty_map, bounds, options, settings, 2, deadline, result};
+    h3::GridRun grid(context, h3::Model::fromSeed(seed, .5, .4, 0));
+    auto& model = grid.model;
+    model.tilts.assign(model.basis.count, Eigen::Vector2d::Zero());
+    for (auto& tilt : model.tilts) {
+        tilt.setConstant(.1);
+        assert(grid.certified(model.geometry()));
+        assert(!grid.commit(false));
+        assert(result.status != sc::Status::Success && result.corridor.controls.empty());
+        tilt.setZero();
+    }
+    grid.cover.push_back({0, 0, 1, sc::Vec3::UnitX(), 0});
+    assert(!grid.commit(false) && result.corridor.controls.empty() && !grid.cover.empty());
+    grid.cover.clear();
+    assert(grid.commit(false) && result.status == sc::Status::Success);
+}
+
 /** @brief 首锚点可解而尾锚点在盘外或反解逆序时，不提交缓存也不读取缺失反馈。 */
 void failedAnchors() {
     const sc::Options options;
@@ -283,13 +418,20 @@ void failedAnchors() {
 /** @brief 串行执行 H3 输入和数值边界回归。 */
 int main() {
     coverLimits();
+    manySupportIntervals();
     closedSegment();
+    largeDistances();
+    smallSupportAtLargeOffset();
     certificateInputs();
     hermiteLimits();
     offsetCurvature();
     tiltedAxes();
     tiltedCertificates();
+    jointTrialRounding();
+    tinyStepPrediction();
     tiltedCaps();
     reversedSeed();
+    subdividedReversal();
+    finalNodeChecks();
     failedAnchors();
 }

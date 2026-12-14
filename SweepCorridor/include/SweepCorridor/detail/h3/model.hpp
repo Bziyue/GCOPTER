@@ -449,6 +449,13 @@ struct SeedArc {
     std::vector<double> arc;
     std::vector<Vec3> moment;
 
+    struct Reversal {
+        size_t corner;
+        double radius;
+        Vec3 along;
+    };
+    std::vector<Reversal> reversals;
+
     struct Moment {
         Vec3 displacement, weighted;
     };
@@ -469,6 +476,29 @@ struct SeedArc {
                 throw std::invalid_argument("invalid Hermite seed edge");
             }
             moment[index] = moment[index - 1] + .5 * (arc[index] + arc[index - 1]) * edge;
+        }
+        constexpr double tolerance2 = 1e-10 * 1e-10;
+        for (size_t corner = 1; corner + 1 < seed.size(); ++corner) {
+            const Vec3 incoming = seed[corner] - seed[corner - 1];
+            const Vec3 outgoing = seed[corner + 1] - seed[corner];
+            if (incoming.dot(outgoing) >= 0) {
+                continue;
+            }
+            const Vec3 along = incoming.normalized(), next = outgoing.normalized();
+            if ((along + next).squaredNorm() > tolerance2) {
+                continue;
+            }
+            size_t first = corner - 1, last = corner + 1;
+            while (first &&
+                   ((seed[first] - seed[first - 1]).normalized() - along).squaredNorm() <= tolerance2) {
+                --first;
+            }
+            while (last + 1 < seed.size() &&
+                   ((seed[last + 1] - seed[last]).normalized() - next).squaredNorm() <= tolerance2) {
+                ++last;
+            }
+            const double radius = .5 * std::min(arc[corner] - arc[first], arc[last] - arc[corner]);
+            reversals.push_back({corner, radius, along});
         }
     }
 
@@ -523,33 +553,26 @@ struct SeedArc {
     /**
      * @brief 给反平行折返生成局部正则初猜；不改种子、弧长或查询域。
      * @param distance 当前节点的原折线弧长（米）。
-     * @param edge 所在边号，须与弧长一致。
      * @param reach 正的平滑半窗上限（米）。
      * @param[in,out] center 原参考中心；仅在折返窗内替换（米）。
      * @param[in,out] tangent 原单位切向；替换时与绕行曲线同向。
      * @return 无返回值；离散化及自然导数重建后仍须通过完整认证。
      */
-    void roundReversal(double distance, int edge, double reach, Vec3& center, Vec3& tangent) const {
-        constexpr double reversalTolerance = 1e-10;
-        const int corner = edge + (distance - arc[edge] > arc[edge + 1] - distance);
-        if (corner == 0 || corner + 1 == int(seed.size())) {
+    void roundReversal(double distance, double reach, Vec3& center, Vec3& tangent) const {
+        const auto reversal = std::lower_bound(reversals.begin(), reversals.end(), distance,
+                                               [&](const Reversal& turn, double position) {
+                                                   return arc[turn.corner] + turn.radius < position;
+                                               });
+        if (reversal == reversals.end()) {
             return;
         }
-
-        // 相邻尖点各占至多半条边，因而只需检查最近的顶点。
-
-        const double incoming = arc[corner] - arc[corner - 1];
-        const double outgoing = arc[corner + 1] - arc[corner];
-        const double window = std::min(reach, .5 * std::min(incoming, outgoing));
+        const size_t corner = reversal->corner;
+        const double window = std::min(reach, reversal->radius);
         const double offset = distance - arc[corner];
         if (std::abs(offset) >= window) {
             return;
         }
-        const Vec3 along = (seed[corner] - seed[corner - 1]).normalized();
-        const Vec3 next = (seed[corner + 1] - seed[corner]).normalized();
-        if ((along + next).squaredNorm() > reversalTolerance * reversalTolerance) {
-            return;
-        }
+        const Vec3& along = reversal->along;
 
         // 轴向偶多项式在两端接回原边，横向奇多项式在窗心给出非零速度。
 
@@ -620,7 +643,7 @@ inline Model Model::sampleSeed(const std::vector<Vec3>& seed, double spacing, do
             out.reference[node] = seed[edge] + fraction * (seed[edge + 1] - seed[edge]);
         }
         Vec3 tangent = path.smoothTangent(distance, edge, smoothing);
-        path.roundReversal(distance, edge, reversalReach, out.reference[node], tangent);
+        path.roundReversal(distance, reversalReach, out.reference[node], tangent);
         if (!node) {
             axis = tangent.unitOrthogonal();
         } else {

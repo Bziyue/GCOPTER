@@ -20,6 +20,10 @@ struct Certificate {
     }
 };
 
+inline double supportResidual(const V9& disk, const Vec3& normal, double bound) {
+    return (normal.dot(disk.head<3>()) - bound) + (shape(disk).transpose() * normal).norm();
+}
+
 /**
  * @brief 由控制圆盘凸包估计半空间最大违反量。
  * @tparam D 原始几何或所传系数曲线的次数，须与控制点数匹配。
@@ -31,8 +35,7 @@ struct Certificate {
 template <int D> inline double supportBound(const Curve<D, V9>& p, const Vec3& normal, double bound) {
     double violation = -INFINITY;
     for (const auto& v : p) {
-        const double residual =
-            normal.dot(v.template head<3>()) + (shape(v).transpose() * normal).norm() - bound;
+        const double residual = supportResidual(v, normal, bound);
         if (!std::isfinite(residual)) {
             return INFINITY;
         }
@@ -64,8 +67,7 @@ inline bool supportCertificate(const Curve<D, V9>& p, const Vec3& n, double b, i
     }
     // 端点越界无法通过内部细分修复。
 
-    if (n.dot(p.front().template head<3>()) + (shape(p.front()).transpose() * n).norm() > b + 1e-9 ||
-        n.dot(p.back().template head<3>()) + (shape(p.back()).transpose() * n).norm() > b + 1e-9) {
+    if (supportResidual(p.front(), n, b) > 1e-9 || supportResidual(p.back(), n, b) > 1e-9) {
         ++r.support_leaves;
         r.support_residual = std::max(r.support_residual, violation);
         return false;

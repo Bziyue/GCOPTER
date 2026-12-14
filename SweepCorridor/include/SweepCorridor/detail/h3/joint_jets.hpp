@@ -11,7 +11,6 @@ struct HermitePatch {
     int begin, end, node;
     double scale;
     std::array<cubic::Curve<3, V9>, 2> curves;
-    std::array<cubic::Curve<3, double>, 2> basis;
 
     /**
      * @brief 提取共享节点两侧的三次控制圆盘及导数权重。
@@ -24,11 +23,7 @@ struct HermitePatch {
         : begin(std::max(0, i - 1)), end(std::min(i + 1, m.basis.count - 1)), node(i),
           scale(3 / m.basis.weight(i)) {
         for (int span = begin; span < end; ++span) {
-            const int k = span - begin;
-            curves[k] = g.curve(span);
-            basis[k].fill(0);
-            basis[k][span == node ? 1 : 2] =
-                (span == node ? 1. : -1.) * (m.basis.breaks[span + 1] - m.basis.breaks[span]) * scale / 3;
+            curves[span - begin] = g.curve(span);
         }
     }
 };
@@ -40,6 +35,7 @@ struct JointPatch {
     const Model& model;
     const GeometryOptions& options;
     State value;
+    V9 base_jet;
     Mat32 frame;
     Vec3 normal;
     Eigen::Vector2d tilt;
@@ -162,6 +158,7 @@ struct JointPatch {
      */
     void refresh(const Geometry& geometry) {
         value = model.x.segment<stateSize>(stateOffset(patch.node));
+        base_jet = model.jets[patch.node];
         tilt.setZero();
         if (!model.tilts.empty()) {
             tilt = model.tilts[patch.node];
@@ -232,6 +229,13 @@ struct JointPatch {
         return sign * area.dot(offset);
     }
 
+    Mat32 trialAxes(const State& state, const JointVector& delta) const {
+        const Eigen::Vector2d inclination = tilt + delta.segment<tiltSize>(stateSize);
+        Mat32 axes = frame * radiusMatrix(state);
+        axes.noalias() += normal * inclination.transpose();
+        return axes;
+    }
+
     /**
      * @brief 复核实际半轴和非线性端面，不以投影预测代替验界。
      * @param delta 相对本轮刷新点的累计联合增量（米）。
@@ -239,8 +243,7 @@ struct JointPatch {
      */
     bool validNode(const JointVector& delta) const {
         const State state = value + delta.head<stateSize>();
-        const Eigen::Vector2d inclination = tilt + delta.segment<tiltSize>(stateSize);
-        const Mat32 axes = frame * radiusMatrix(state) + normal * inclination.transpose();
+        const Mat32 axes = trialAxes(state, delta);
         const bool internal = patch.node > 0 && patch.node + 1 < model.basis.count;
         return validSemiAxes(axes, options) && (internal || capSlack(axes, state.head<3>()) >= 0);
     }
@@ -425,12 +428,16 @@ struct JointPatch {
      */
     cubic::Curve<3, V9> curve(int span, const JointVector& d) const {
         auto p = patch.curves[span - patch.begin];
-        const V9 node = nodeDirection(d);
-        for (int j = 0; j < 4; ++j) {
-            if ((span == patch.node && j < 2) || (span != patch.node && j >= 2)) {
-                p[j] += node;
-            }
-            p[j] += patch.basis[span - patch.begin][j] * d.tail<worldSize>();
+        const State state = value + d.head<stateSize>();
+        const V9 node = pack(model.reference[patch.node] + state.head<3>(), trialAxes(state, d));
+        const V9 derivative = base_jet + patch.scale * d.tail<worldSize>();
+        const double width = (model.basis.breaks[span + 1] - model.basis.breaks[span]) / 3;
+        if (span == patch.node) {
+            p[0] = node;
+            p[1] = node + width * derivative;
+        } else {
+            p[2] = node - width * derivative;
+            p[3] = node;
         }
         return p;
     }
@@ -605,7 +612,6 @@ struct JointSweep {
     /**
      * @brief 回溯联合方向，检查锚点、充分下降和全圆盘正则性。
      * @param patch 当前节点的联合优化块。
-     * @param old 该节点扫描前的九维全局参数导数（米）。
      * @param[in,out] movement 相对块初始状态的已接受联合增量（米）。
      * @param step 与当前变量同尺度的搜索方向。
      * @param decrease 当前梯度与方向的内积，须小于零。
@@ -613,7 +619,7 @@ struct JointSweep {
      * @param[in,out] fraction 本次节点访问内的初始步长占比，取值在零与一之间。
      * @return 已提交可行增量时为真；失败恢复原状态。
      */
-    bool searchNode(const JointPatch& patch, const V9& old, JointVector& movement, const JointVector& step,
+    bool searchNode(const JointPatch& patch, JointVector& movement, const JointVector& step,
                     double decrease, double cap_loss, double& fraction) {
         const int node = patch.patch.node;
         const bool touches_anchor =
@@ -621,7 +627,7 @@ struct JointSweep {
             (anchors[1].span >= patch.patch.begin && anchors[1].span < patch.patch.end);
         const bool affects_cap = affectsCap(patch.patch);
         auto assign = [&](const JointVector& state) {
-            model.jets[node] = old + patch.patch.scale * state.tail<worldSize>();
+            model.jets[node] = patch.base_jet + patch.patch.scale * state.tail<worldSize>();
             model.x.segment<stateSize>(stateOffset(node)) = patch.value + state.head<stateSize>();
             model.tilts[node] = patch.tilt + state.segment<tiltSize>(stateSize);
         };
@@ -631,7 +637,9 @@ struct JointSweep {
         line.total -= cap_loss;
         constexpr double minimumStep = 1e-10;
         constexpr double contraction = .5;
-        const double initial_step = line.barrier.step * fraction;
+        const double predicted = line.barrier.step * fraction;
+        const double initial_step =
+            predicted < minimumStep && line.barrier.step >= minimumStep ? line.barrier.step : predicted;
         for (double alpha = initial_step; alpha >= minimumStep; alpha *= contraction) {
             const JointVector next = movement + alpha * step;
             metrics.joint_backtracks += alpha < initial_step;
@@ -682,7 +690,6 @@ struct JointSweep {
         StageTimer phase(settings.profile);
         patch.refresh(geometry);
         metrics.joint_refresh_ms += phase.elapsed();
-        const V9 old = model.jets[node];
         JointVector movement = JointVector::Zero();
         double fraction = 1;
         bool changed = false;
@@ -726,7 +733,7 @@ struct JointSweep {
             }
             metrics.joint_solve_ms += phase.elapsed();
             phase.restart();
-            const bool accepted = searchNode(patch, old, movement, step, decrease, cap_loss, fraction);
+            const bool accepted = searchNode(patch, movement, step, decrease, cap_loss, fraction);
             changed |= accepted;
             metrics.joint_line_ms += phase.elapsed();
             metrics.joint_steps += accepted;

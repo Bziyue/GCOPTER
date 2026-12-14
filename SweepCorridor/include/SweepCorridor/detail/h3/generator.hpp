@@ -120,7 +120,7 @@ struct GridRun {
     std::unique_ptr<Problem> initialProblem() {
         StageTimer timer(settings.profile);
         auto problem = std::make_unique<Problem>(model, cover, context.length, context.options, settings,
-                                                 nullptr, nullptr, false);
+                                                 nullptr, nullptr, false, &context.deadline);
         auto& metrics = context.result.optimizer;
         const double elapsed = timer.elapsed();
         ++metrics.energy_builds;
@@ -249,7 +249,7 @@ struct GridRun {
                 ++metrics.energy_builds;
             }
             Problem problem(model, cover, context.length, context.options, current,
-                            initial ? initial->energy : nullptr, initial.get());
+                            initial ? initial->energy : nullptr, initial.get(), true, &context.deadline);
             if (lift && !std::isfinite(problem.objective(model.x, .003 / model.basis.count))) {
                 return nullptr;
             }
@@ -306,13 +306,25 @@ struct GridRun {
             return false;
         }
         refine(*constraints);
+        return commit(coarse);
+    }
 
-        // 各阶段只提交已认证状态，失败候选不写入导出结果。
-
+    bool commit(bool coarse) {
+        for (int node = 0; node < model.basis.count; ++node) {
+            if (!validSemiAxes(model.sectionAxes(model.x, node), context.options)) {
+                context.result.message = "final section axes";
+                return false;
+            }
+        }
+        auto geometry = model.geometry();
+        if (!certified(geometry)) {
+            context.result.message = "final full-disk certificate";
+            return false;
+        }
         auto& result = context.result;
         result.coarse_start_used = coarse;
         result.intermediate_radius_used = intermediate;
-        result.corridor = model.geometry();
+        result.corridor = std::move(geometry);
         result.cover = std::move(cover);
         result.status = Status::Success;
         result.message.clear();

@@ -83,10 +83,12 @@ inline double segmentVoxelDistanceSquared(const Vec3& a,const Vec3& b,
 
 inline double ObstacleIndex::pointDistance(int id, const Vec3& point) const {
   const auto& obstacle = obstacles_[id];
-  const Vec3 delta = point - obstacle.center;
+  Vec3 delta = point - obstacle.center;
   if (voxel_half_width_ > 0)
-    return (delta.cwiseAbs().array() - voxel_half_width_).max(0.).matrix().norm();
-  return std::max(0., delta.norm() - obstacle.radius);
+    delta = (delta.cwiseAbs().array() - voxel_half_width_).max(0.).matrix();
+  const double squared = delta.squaredNorm();
+  const double distance = std::isfinite(squared) ? std::sqrt(squared) : delta.stableNorm();
+  return voxel_half_width_ > 0 ? distance : std::max(0., distance - obstacle.radius);
 }
 
 inline double ObstacleIndex::supportExtent(int id, const Vec3& direction) const {

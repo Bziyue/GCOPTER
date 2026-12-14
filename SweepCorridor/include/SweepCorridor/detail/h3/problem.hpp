@@ -2,6 +2,7 @@
 #pragma once
 #include "model.hpp"
 #include <iterator>
+#include <map>
 #include <tuple>
 
 namespace SweepCorridor::internal::h3 {
@@ -169,7 +170,7 @@ struct Problem {
      */
     Problem(const Model& m, const std::vector<internal::detail::SupportPlane>& cover, double length,
             const GeometryOptions& o, const OptimizerSettings& s, std::shared_ptr<const Energy> e = {},
-            const Problem* previous = nullptr, bool progress = true);
+            const Problem* previous = nullptr, bool progress = true, const Deadline* deadline = nullptr);
     /**
      * @brief 计算全局二次能量和内点障碍，不含体积与锚点。
      * @param x 按节点连续存放的六维状态（米）。
@@ -308,29 +309,58 @@ inline size_t mergeSupports(std::vector<cubic::Support>& supports) {
  */
 inline std::shared_ptr<Problem::Constraints>
 buildSupportGroups(const Model& model, const std::vector<SupportPlane>& cover, GroupBuildMetrics& metrics,
-                   const std::vector<unsigned char>* spans = nullptr) {
+                   const std::vector<unsigned char>* spans = nullptr, const Deadline* deadline = nullptr) {
     auto data = std::make_shared<Problem::Constraints>();
     constexpr size_t rows_per_span = 4;
     struct Interval {
         double begin, end;
         std::array<int, rows_per_span> ids;
     };
+    struct Index {
+        std::map<std::pair<double, double>, size_t> rows;
+        std::map<double, int> endpoints;
+
+        void insert(const Interval& row, size_t position) {
+            rows.emplace(std::make_pair(row.begin, row.end), position);
+            endpoints.try_emplace(row.begin, row.ids[0]);
+            if (row.begin != row.end) {
+                endpoints.try_emplace(row.end, row.ids[3]);
+            }
+        }
+    };
+    constexpr size_t flat_limit = 64;
     constexpr size_t typical_supports = 16;
     data->groups.reserve(rows_per_span * model.basis.count);
     std::vector<int> knots(model.basis.count, -1);
     std::vector<Interval> intervals;
+    std::unique_ptr<Index> lookup;
+    auto checkDeadline = [deadline, work = 0u]() mutable {
+        if ((++work & 1023u) == 0 && deadline) {
+            deadline->check();
+        }
+    };
     int span = -1;
     for (const auto& plane : cover) {
+        checkDeadline();
         if (spans && !(*spans)[plane.span]) {
             continue;
         }
         if (span != plane.span) {
             span = plane.span;
             intervals.clear();
+            lookup.reset();
         }
-        auto found = std::find_if(intervals.begin(), intervals.end(), [&](const Interval& row) {
-            return row.begin == plane.begin && row.end == plane.end;
-        });
+        auto found = intervals.end();
+        if (lookup) {
+            const auto match = lookup->rows.find({plane.begin, plane.end});
+            if (match != lookup->rows.end()) {
+                found = intervals.begin() + match->second;
+            }
+        } else {
+            found = std::find_if(intervals.begin(), intervals.end(), [&](const Interval& row) {
+                return row.begin == plane.begin && row.end == plane.end;
+            });
+        }
         const int count = plane.begin == plane.end ? 1 : rows_per_span;
         if (found == intervals.end()) {
             ++metrics.misses;
@@ -347,6 +377,11 @@ buildSupportGroups(const Model& model, const std::vector<SupportPlane>& cover, G
                     if (position == 0 || position == 1) {
                         knot = &knots[span + (position == 1)];
                         id = *knot;
+                    } else if (lookup) {
+                        const auto endpoint = lookup->endpoints.find(position);
+                        if (endpoint != lookup->endpoints.end()) {
+                            id = endpoint->second;
+                        }
                     } else {
                         for (const auto& previous : intervals) {
                             if (previous.begin == position || previous.end == position) {
@@ -367,6 +402,14 @@ buildSupportGroups(const Model& model, const std::vector<SupportPlane>& cover, G
             }
             intervals.push_back(row);
             found = std::prev(intervals.end());
+            if (lookup) {
+                lookup->insert(row, intervals.size() - 1);
+            } else if (intervals.size() > flat_limit) {
+                lookup = std::make_unique<Index>();
+                for (size_t position = 0; position < intervals.size(); ++position) {
+                    lookup->insert(intervals[position], position);
+                }
+            }
         } else {
             ++metrics.hits;
             metrics.reuses += count;
@@ -378,6 +421,7 @@ buildSupportGroups(const Model& model, const std::vector<SupportPlane>& cover, G
         }
     }
     for (auto& group : data->groups) {
+        checkDeadline();
         data->merged += mergeSupports(group.supports);
     }
     return data;
@@ -397,7 +441,8 @@ buildSupportGroups(const Model& model, const std::vector<SupportPlane>& cover, G
  */
 inline Problem::Problem(const Model& m, const std::vector<internal::detail::SupportPlane>& cover,
                         double length, const GeometryOptions& o, const OptimizerSettings& s,
-                        std::shared_ptr<const Energy> e, const Problem* previous, bool progress)
+                        std::shared_ptr<const Energy> e, const Problem* previous, bool progress,
+                        const Deadline* deadline)
     : model(m), options(o), settings(s), regularity(s.regularity(length)),
       energy(e ? std::move(e) : std::make_shared<Energy>(m, length, s)), quadratic(energy->quadratic),
       linear(energy->linear) {
@@ -406,7 +451,7 @@ inline Problem::Problem(const Model& m, const std::vector<internal::detail::Supp
         reused_construction = true;
     } else {
         GroupBuildMetrics group_metrics;
-        auto data = buildSupportGroups(m, cover, group_metrics);
+        auto data = buildSupportGroups(m, cover, group_metrics, nullptr, deadline);
         basis_cache_hits += group_metrics.hits;
         basis_cache_misses += group_metrics.misses;
         group_lookup_reuses += group_metrics.reuses;

@@ -325,7 +325,7 @@ inline void refineLocal(Model& model, std::vector<internal::detail::SupportPlane
         }
         StageTimer setup(settings.profile);
         GroupBuildMetrics grouping;
-        auto constraints = buildSupportGroups(model, cover, grouping, &support_spans);
+        auto constraints = buildSupportGroups(model, cover, grouping, &support_spans, &deadline);
         metrics.local_setup_ms += setup.elapsed();
         if (settings.refresh_shape) {
             auto local = settings;
