@@ -147,6 +147,9 @@ inflationCover(const Geometry& g, const ObstacleIndex& index, const Bounds& boun
     using Patch = cubic::GeometryPatch<3>;
     using Planes = std::vector<internal::detail::SupportPlane>;
     Planes out;
+    Planes proposal;
+    constexpr size_t bounds_per_span = 12;
+    out.reserve(bounds_per_span * g.pieces());
     for (int first = 0; first < int(g.pieces());) {
         const int end = coverGroupEnd(layout, first, group_size);
         const int middle = first + (end - first) / 2;
@@ -158,7 +161,7 @@ inflationCover(const Geometry& g, const ObstacleIndex& index, const Bounds& boun
         };
         deadline.check();
         separateInflationSpan(builder, representative, layout, floor(middle));
-        Planes proposal;
+        proposal.clear();
         proposal.swap(builder.planes);
 
         // 只有整段有效的障碍平面才可跨段复用。

@@ -163,12 +163,12 @@ inline double Problem::objective(const Eigen::VectorXd& x, double mu, Eigen::Vec
  * @param x 按节点连续存放的六维状态（米）。
  * @param direction 与节点状态同维的搜索方向（米）。
  * @param mu 非负的约束障碍系数。
+ * @param line 可移入的前一轮工作区，旧方向上的全部系数均作废。
  * @return 带可行步长上限的模型；起点必须严格可行。
  */
 inline LineModel Problem::prepareLine(const Eigen::VectorXd& x, const Eigen::VectorXd& direction,
-                                      double mu) const {
-    LineModel line;
-    line.terms.reserve(geometry->count + cuts.size() + 4 * model.basis.count);
+                                      double mu, LineModel line) const {
+    line.reset(geometry->retained + cuts.size(), model.basis.count);
     line.linear = direction.dot(quadratic.multiply(x) + linear);
     line.quadratic = .5 * direction.dot(quadratic.multiply(direction));
     for (int node = 0; node < model.basis.count; ++node) {

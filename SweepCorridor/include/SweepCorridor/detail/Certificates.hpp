@@ -86,7 +86,7 @@ inline bool supportCertificate(const Curve<D, V9>& p, const Vec3& n, double b, i
 template <int D>
 inline Curve<3 * D - 1, Vec3> jacobianCoefficients(const Curve<D, V9>& p,
                                                    Curve<2 * D, Vec3>* section_normals = nullptr) {
-    static const auto weights = [] {
+    static constexpr auto weights = [] {
         struct Products {
             std::array<std::array<double, D + 1>, D + 1> normal{};
             std::array<std::array<double, 2 * D + 1>, D> cone{};
@@ -107,7 +107,8 @@ inline Curve<3 * D - 1, Vec3> jacobianCoefficients(const Curve<D, V9>& p,
 
     // 先计算截面法向多项式，再与三通道导数做乘积。
 
-    Curve<2 * D, Vec3> normals;
+    Curve<2 * D, Vec3> storage;
+    auto& normals = section_normals ? *section_normals : storage;
     Curve<3 * D - 1, Vec3> cone;
     for (auto& v : normals) {
         v.setZero();
@@ -117,18 +118,18 @@ inline Curve<3 * D - 1, Vec3> jacobianCoefficients(const Curve<D, V9>& p,
     }
     for (int j = 0; j <= D; ++j) {
         for (int k = 0; k <= D; ++k) {
-            normals[j + k] += weights.normal[j][k] * shape(p[j]).col(0).cross(shape(p[k]).col(1));
+            normals[j + k] += weights.normal[j][k] *
+                              p[j].template segment<3>(3).cross(p[k].template tail<3>());
         }
     }
     for (int j = 0; j < D; ++j) {
+        const V9 difference = p[j + 1] - p[j];
+        const Mat32 axes = shape(difference);
         for (int k = 0; k <= 2 * D; ++k) {
             const Vec3 n = weights.cone[j][k] * normals[k];
-            cone[j + k][0] += (p[j + 1] - p[j]).template head<3>().dot(n);
-            cone[j + k].template tail<2>() += (shape(p[j + 1]) - shape(p[j])).transpose() * n;
+            cone[j + k][0] += difference.head<3>().dot(n);
+            cone[j + k].template tail<2>() += axes.transpose() * n;
         }
-    }
-    if (section_normals) {
-        *section_normals = normals;
     }
     return cone;
 }
@@ -210,18 +211,18 @@ inline bool diskConeCertificate(const Curve<D, Vec3>& cone, double epsilon, doub
                                 int depth = 0) {
     double max_ratio2 = 0;
     bool interior = true;
-    auto valid = [&](const Vec3& v) {
-        const double axis = v[0], tilt2 = v.tail<2>().squaredNorm();
+    auto valid = [&](double axis, double tilt2) {
         const double allowed = std::min(axis - epsilon, (1 - margin) * axis);
         return allowed > 0 && tilt2 < allowed * allowed;
     };
     for (const auto& v : cone) {
-        interior = valid(v) && interior;
-        max_ratio2 =
-            std::max(max_ratio2, v[0] > 0 ? v.template tail<2>().squaredNorm() / (v[0] * v[0]) : INFINITY);
+        const double tilt2 = v.template tail<2>().squaredNorm();
+        interior = valid(v[0], tilt2) && interior;
+        max_ratio2 = std::max(max_ratio2, v[0] > 0 ? tilt2 / (v[0] * v[0]) : INFINITY);
     }
     r.jacobian_depth = std::max(r.jacobian_depth, depth);
-    if (interior || depth == 12 || !valid(cone.front()) || !valid(cone.back())) {
+    if (interior || depth == 12 || !valid(cone.front()[0], cone.front().template tail<2>().squaredNorm()) ||
+        !valid(cone.back()[0], cone.back().template tail<2>().squaredNorm())) {
         ++r.jacobian_leaves;
         r.cone_relative_margin = std::min(r.cone_relative_margin, 1 - std::sqrt(max_ratio2));
         return interior;
@@ -326,6 +327,8 @@ inline bool jacobianCertificate(const Curve<D, V9>& p, Certificate& r,
 inline Certificate certify(const Geometry& g, const std::vector<detail::SupportPlane>& cover,
                            int support_depth = 9, JacobianRequirement requirement = {}) {
     Certificate out;
+    Curve<3, V9> restricted;
+    const detail::SupportPlane* previous = nullptr;
     for (const auto& c : cover) {
         if (c.span < 0 || static_cast<std::size_t>(c.span) >= g.pieces() || !c.normal.allFinite() ||
             !std::isfinite(c.bound) || !(0 <= c.begin && c.begin <= c.end && c.end <= 1)) {
@@ -334,8 +337,13 @@ inline Certificate certify(const Geometry& g, const std::vector<detail::SupportP
             out.support_residual = INFINITY;
             return out;
         }
-        const bool ok = supportCertificate<3>(restrictCurve<3>(g.curve(c.span), c.begin, c.end), c.normal,
-                                              c.bound, support_depth, out);
+        // 同一子区间的平面共享控制圆盘，仍逐面、逐叶核验并累计裕量。
+
+        if (!previous || c.span != previous->span || c.begin != previous->begin || c.end != previous->end) {
+            restricted = restrictCurve<3>(g.curve(c.span), c.begin, c.end);
+            previous = &c;
+        }
+        const bool ok = supportCertificate<3>(restricted, c.normal, c.bound, support_depth, out);
         out.support_failed += !ok;
     }
 

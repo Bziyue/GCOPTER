@@ -17,29 +17,39 @@ struct ObstacleGroups {
     unsigned long long alive;
     int begin, end, nearest;
   };
+  static constexpr int block_size = 32;
   std::vector<Block> blocks;
   bool uniform_radius = true;
 };
-inline ObstacleGroups obstacleGroups(const std::vector<int>& ids,
-                                     const ObstacleIndex& map) {
-  ObstacleGroups result;
-  result.blocks.reserve((ids.size() + 31) / 32);
-  for (int begin = 0; begin < int(ids.size()); begin += 32) {
-    const int end = std::min(begin + 32, int(ids.size()));
-    Vec3 lo = map.obstacles()[ids[begin]].center, hi = lo;
-    double rmin = INFINITY, rmax = 0;
-    for (int j = begin; j < end; ++j) {
-      const auto& sphere = map.obstacles()[ids[j]];
-      lo = lo.cwiseMin(sphere.center);
-      hi = hi.cwiseMax(sphere.center);
-      rmin = std::min(rmin, sphere.radius);
-      rmax = std::max(rmax, sphere.radius);
-      result.uniform_radius &= sphere.radius == map.obstacles()[ids.front()].radius;
+/**
+ * @brief 按查询顺序构造空间包，体素索引的外接球半径由分辨率唯一确定。
+ * @param ids 有效的障碍编号，可为空。
+ * @param map 与编号对应的只读空间索引。
+ * @return 包内中心包围盒和半径范围，候选位均置为有效。
+ */
+inline ObstacleGroups obstacleGroups(const std::vector<int>& ids, const ObstacleIndex& map) {
+    ObstacleGroups result;
+    constexpr int width = ObstacleGroups::block_size;
+    result.blocks.reserve((ids.size() + width - 1) / width);
+    for (int begin = 0; begin < int(ids.size()); begin += width) {
+        const int end = std::min(begin + width, int(ids.size()));
+        const auto& first = map.obstacles()[ids[begin]];
+        Vec3 lower = first.center, upper = lower;
+        double minimum = first.radius, maximum = first.radius;
+        for (int index = begin + 1; index < end; ++index) {
+            const auto& sphere = map.obstacles()[ids[index]];
+            lower = lower.cwiseMin(sphere.center);
+            upper = upper.cwiseMax(sphere.center);
+            if (map.voxelHalfWidth() == 0) {
+                minimum = std::min(minimum, sphere.radius);
+                maximum = std::max(maximum, sphere.radius);
+            }
+        }
+        result.uniform_radius &= minimum == maximum && minimum == map.obstacles()[ids.front()].radius;
+        result.blocks.push_back({.5 * lower + .5 * upper, .5 * upper - .5 * lower, minimum, maximum,
+                                 (1ull << (end - begin)) - 1, begin, end, -1});
     }
-    result.blocks.push_back({.5 * lo + .5 * hi, .5 * hi - .5 * lo, rmin, rmax,
-                            (1ull << (end-begin))-1, begin, end, -1});
-  }
-  return result;
+    return result;
 }
 
 struct QueryCache {
@@ -63,7 +73,8 @@ struct QueryCache {
     } else {
       map.query(lower, upper, scratch);
       const std::size_t index_bytes = scratch.capacity() * sizeof(int);
-      const std::size_t group_bytes = ((scratch.size() + 31) / 32) * sizeof(ObstacleGroups::Block);
+      constexpr int width = ObstacleGroups::block_size;
+      const std::size_t group_bytes = ((scratch.size() + width - 1) / width) * sizeof(ObstacleGroups::Block);
       if (index_bytes + group_bytes <= byte_limit - bytes) {
         auto grouped = obstacleGroups(scratch, map);
         const std::size_t size = index_bytes + grouped.blocks.capacity() * sizeof(ObstacleGroups::Block);

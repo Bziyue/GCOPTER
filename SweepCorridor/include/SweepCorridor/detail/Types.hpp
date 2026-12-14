@@ -98,6 +98,14 @@ public:
      */
     void query(const Vec3& lower, const Vec3& upper, std::vector<int>& ids) const;
 
+    /**
+     * @brief 在给定距离上限内查找最近实体，不生成候选编号列表。
+     * @param point 有限世界坐标点（米）。
+     * @param limit 非负搜索距离上限（米）。
+     * @return 最近实体距离与上限中的较小值，空索引返回上限。
+     */
+    double nearestDistance(const Vec3& point, double limit) const;
+
 private:
     struct Node {
         Vec3 lower, upper;

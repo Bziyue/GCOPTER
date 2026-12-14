@@ -5,7 +5,6 @@
 #include "problem.hpp"
 
 namespace SweepCorridor::internal::h3 {
-using M9 = Eigen::Matrix<double, 9, 9>;
 
 /** 共享一阶导数对节点左右相邻片段的局部影响。 */
 struct HermitePatch {
@@ -76,6 +75,7 @@ struct JointPatch {
     V15 energy_gradient = V15::Zero();
     M15 energy_hessian = M15::Zero();
     double old_volume = 0;
+    size_t support_count = 0;
 
     /**
      * @brief 预装配一个节点的六维状态与九维导数联合问题。
@@ -86,10 +86,11 @@ struct JointPatch {
      * @param o 已通过校验的几何及资源选项，长度以米计。
      * @param factor 弯曲能量的有效阶段倍率。
      * @param shared 与当前网格对应的完整支撑组，含未剪枝行。
+     * @param defer_refresh 仅扫描器可延后首次刷新，求值前必须调用 refresh。
      * @return 无返回值；支撑引用在整个扫描期间必须有效。
      */
     JointPatch(const Model& m, const Geometry& geometry, int node, double length, const GeometryOptions& o,
-               double factor, const std::vector<const NodalGroup*>& shared)
+               double factor, const std::vector<const NodalGroup*>& shared, bool defer_refresh = false)
         : patch(m, geometry, node), model(m), options(o), value(m.x.segment<stateSize>(stateOffset(node))),
           frame(m.frames[node]) {
         const Map j = m.jacobian(node);
@@ -143,13 +144,16 @@ struct JointPatch {
                 hermiteWeights(g.basis, m.basis.breaks[g.span + 1] - m.basis.breaks[g.span]);
             g.node_basis = weights[node - g.span];
             g.jet_basis = patch.scale * weights[node - g.span + 2];
+            support_count += g.supports.size();
             // 释放导数后剪枝证明不再成立，必须保留所有已合并的支撑。
 
             groups.push_back(std::move(g));
         }
         const double offset = 2 * OptimizerSettings::offset_weight * m.basis.weight(node);
         energy_hessian.topLeftCorner<3, 3>().diagonal().array() += offset;
-        refresh(geometry);
+        if (!defer_refresh) {
+            refresh(geometry);
+        }
     }
 
     /**
@@ -255,6 +259,7 @@ struct JointPatch {
 
     /**
      * @brief 装配联合块目标、梯度与正定近似曲率。
+     * @tparam WithSupportValue 是否累加支撑对数值；关闭时仅使用可行性与微分。
      * @param d 已缩放的局部变量增量（米）。
      * @param global_volume 当前折算后的正扫掠体积（立方米）。
      * @param mu 非负的约束障碍系数。
@@ -265,6 +270,7 @@ struct JointPatch {
      * @param cap_gradient 可选的端部折算体积对联合变量的梯度。
      * @return 相对目标值；体积非正或约束越界返回正无穷。
      */
+    template <bool WithSupportValue = true>
     double objective(const V15& d, double global_volume, double mu, V15* gradient = nullptr,
                      M15* hessian = nullptr, double* pressure = nullptr, double cap_loss = 0,
                      const V15* cap_gradient = nullptr) const {
@@ -328,15 +334,21 @@ struct JointPatch {
                 group.reference + group.node_basis * node_delta + group.jet_basis * d.tail<worldSize>();
             V9 g = V9::Zero();
             M9 h = M9::Zero();
-            if (!cubic::exactSupportJets<true>(group.supports, group.supports.size(), y, mu, g, h, cost,
-                                               pressure)) {
+            if (!cubic::exactSupportJets<WithSupportValue>(group.supports, group.supports.size(), y, mu,
+                                                           g, h, cost, pressure)) {
                 return INFINITY;
             }
             if (gradient) {
                 gradient->head<stateSize>() += group.node_basis * pull(g);
                 gradient->tail<worldSize>() += group.jet_basis * g;
             }
+            // 两组增量分别乘节点基和导数基；为零的基不产生对应的对角块和交叉块。
+
             if (hessian) {
+                if (group.node_basis == 0) {
+                    hessian->bottomRightCorner<9, 9>() += group.jet_basis * group.jet_basis * h;
+                    continue;
+                }
                 Map hj;
                 hj.leftCols<3>() = h.leftCols<3>();
                 hj.col(radiusXX) = h.block<9, 3>(0, worldAxisU) * frame.col(0);
@@ -348,6 +360,9 @@ struct JointPatch {
                     nn.col(col) = pull(hj.col(col));
                 }
                 hessian->topLeftCorner<6, 6>() += group.node_basis * group.node_basis * nn;
+                if (group.jet_basis == 0) {
+                    continue;
+                }
                 hessian->topRightCorner<6, 9>() += group.node_basis * group.jet_basis * hj.transpose();
                 hessian->bottomLeftCorner<9, 6>() += group.node_basis * group.jet_basis * hj;
                 hessian->bottomRightCorner<9, 9>() += group.jet_basis * group.jet_basis * h;
@@ -380,14 +395,26 @@ struct JointPatch {
         double total = 0;
 
         /**
-         * @brief 计算联合方向上包含端部折扣的目标变化量。
+         * @brief 计算联合方向上包含端部折扣的负对数体积变化量。
          * @param alpha 非负的无量纲试探步长。
          * @param cap_loss 本次计算须扣除的端部体积项（立方米）。
          * @return 相对当前目标的增量；非正体积或越界时为正无穷。
          */
-        double delta(double alpha, double cap_loss = 0) const {
+        double volumeDelta(double alpha, double cap_loss) const {
             const double dv = alpha * (volume[0] + alpha * (volume[1] + alpha * volume[2])) - cap_loss;
-            return dv > -total ? barrier.delta(alpha) - std::log1p(dv / total) : INFINITY;
+            return dv > -total ? -std::log1p(dv / total) : INFINITY;
+        }
+
+        /** @brief 对数障碍和折算体积的精确目标增量，越界时返回正无穷。 */
+        double delta(double alpha, double cap_loss = 0) const {
+            return barrier.delta(alpha) + volumeDelta(alpha, cap_loss);
+        }
+
+        /** @brief 上界不足以确认 Armijo 条件时，回到同一试探点的精确对数差。 */
+        bool sufficient(double alpha, double cap_loss, double target) const {
+            const double change = volumeDelta(alpha, cap_loss);
+            return std::isfinite(change) && (barrier.upperBound(alpha) + change <= target ||
+                                             barrier.delta(alpha) + change <= target);
         }
     };
 
@@ -397,12 +424,15 @@ struct JointPatch {
      * @param step 与当前变量同尺度的搜索方向。
      * @param global_volume 当前折算后的正扫掠体积（立方米）。
      * @param mu 非负的约束障碍系数。
+     * @param storage 移入上一轮的工作区，原有步长和系数均作废。
      * @return 带可行步长上限的模型；起点必须严格可行。
      */
-    Line prepareLine(const V15& d, const V15& step, double global_volume, double mu) const {
-        Line line;
+    Line prepareLine(const V15& d, const V15& step, double global_volume, double mu,
+                     LineModel storage = {}) const {
+        Line line{std::move(storage)};
+        line.barrier.reset(support_count, 1);
         line.volume.setZero();
-        line.total = global_volume + volume(d) - old_volume;
+        double current_volume = 0;
         line.barrier.linear = step.dot(energy_gradient + energy_hessian * d);
         line.barrier.quadratic = .5 * step.dot(energy_hessian * step);
         line.barrier.appendNode(value + d.head<stateSize>(), step.head<stateSize>(), options,
@@ -429,9 +459,11 @@ struct JointPatch {
             const Vec3 normal = m.col(0).cross(m.col(1)),
                        first = dm.col(0).cross(m.col(1)) + m.col(0).cross(dm.col(1)),
                        second = dm.col(0).cross(dm.col(1));
+            current_volume += s.weight * normal.dot(tangent);
             line.volume += s.weight * Vec3(normal.dot(dt) + first.dot(tangent),
                                            first.dot(dt) + second.dot(tangent), second.dot(dt));
         }
+        line.total = global_volume + current_volume - old_volume;
         line.barrier.finish();
         return line;
     }
@@ -489,6 +521,7 @@ struct JointSweep {
     cubic::JacobianRequirement requirement;
     JetMetrics& metrics;
     JointFeedback* feedback;
+    JointPatch::Line line{};
 
     /**
      * @brief 按段宽检查联合候选覆盖的相邻片段。
@@ -540,7 +573,7 @@ struct JointSweep {
         };
         // 端部试探必须重定位锚点，回退时同步恢复模型。
 
-        auto line = patch.prepareLine(movement, step, volume, mu);
+        line = patch.prepareLine(movement, step, volume, mu, std::move(line.barrier));
         line.total -= cap_loss;
         const double initial_step = line.barrier.step;
         for (double alpha = initial_step; alpha >= 1e-10; alpha *= .5) {
@@ -558,8 +591,9 @@ struct JointSweep {
                     next_cap = capVolume(model, model.x, trial);
                 }
             }
-            const double delta = line.delta(alpha, discount * (next_cap - cap));
-            const bool valid = delta <= 1e-4 * alpha * decrease && regular(patch, next);
+            const double cap_change = discount * (next_cap - cap);
+            const double target = 1e-4 * alpha * decrease;
+            const bool valid = line.sufficient(alpha, cap_change, target) && regular(patch, next);
             if (!valid) {
                 if (touches_anchor || affects_cap) {
                     assign(movement);
@@ -608,8 +642,9 @@ struct JointSweep {
                     });
             }
             const double cap_loss = discount * (cap - initial_cap);
-            const double cost = patch.objective(movement, volume, mu, &gradient, &hessian,
-                                                feedback ? &pressure : nullptr, cap_loss, &cap_gradient);
+            const double cost = patch.objective<false>(movement, volume, mu, &gradient, &hessian,
+                                                        feedback ? &pressure : nullptr, cap_loss,
+                                                        &cap_gradient);
             if (!std::isfinite(cost)) {
                 break;
             }
@@ -706,14 +741,12 @@ inline bool optimizeJointJets(Model& m, double length, const GeometryOptions& op
             continue;
         }
         patches.emplace_back(m, geometry, node, length, options, settings.jointBending(),
-                             node_groups[node]);
+                             node_groups[node], true);
     }
     metrics.joint_setup_ms += phase.elapsed();
     for (const auto& p : patches) {
         metrics.joint_groups += p.groups.size();
-        for (const auto& g : p.groups) {
-            metrics.joint_supports += g.supports.size();
-        }
+        metrics.joint_supports += p.support_count;
     }
 
     // 各轮交替扫描，避免始终偏向同一端。

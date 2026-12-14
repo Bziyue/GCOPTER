@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "model.hpp"
-#include <map>
+#include <iterator>
+#include <tuple>
 
 namespace SweepCorridor::internal::h3 {
 struct Group : cubic::SupportGroup {
@@ -89,13 +90,12 @@ struct Group : cubic::SupportGroup {
     void accumulate(const V9& gradient_world, const Eigen::Matrix<double, 9, 9>& curvature,
                     Eigen::VectorXd& gradient, BlockTridiagonal& hessian) const {
         accumulateGradient(gradient_world, gradient);
-        const Map left = worldMap(maps[0], center_weights[0]);
-        const Map right = worldMap(maps[1], center_weights[1]);
-        const Map product = curvature * left;
+        const Map left = projectColumns(curvature, maps[0], center_weights[0]);
+        const Map right = projectColumns(curvature, maps[1], center_weights[1]);
         const int node = first / stateSize;
-        hessian.diagonal[node] += left.transpose() * product;
-        hessian.lower[node] += right.transpose() * product;
-        hessian.diagonal[node + 1] += right.transpose() * (curvature * right);
+        hessian.diagonal[node] += projectRows(maps[0], center_weights[0], left);
+        hessian.lower[node] += projectRows(maps[1], center_weights[1], left);
+        hessian.diagonal[node + 1] += projectRows<true>(maps[1], center_weights[1], right);
     }
 };
 
@@ -186,9 +186,11 @@ struct Problem {
      * @param x 按节点连续存放的六维状态（米）。
      * @param direction 与节点状态同维的搜索方向（米）。
      * @param mu 非负的约束障碍系数。
+     * @param line 可移入旧模型复用存储，所有系数重新计算。
      * @return 带可行步长上限的模型；起点必须严格可行。
      */
-    LineModel prepareLine(const Eigen::VectorXd& x, const Eigen::VectorXd& direction, double mu) const;
+    LineModel prepareLine(const Eigen::VectorXd& x, const Eigen::VectorXd& direction, double mu,
+                          LineModel line = {}) const;
     /**
      * @brief 按递减障碍参数执行带状牛顿迭代。
      * @param[in,out] x 当前全局节点状态及最后接受的可行解（米）。
@@ -207,7 +209,6 @@ struct SupportRows {
     Curve<3, Eigen::Vector2d> weights;
     Curve<3, V9> offsets;
     Curve<3, Eigen::Vector4d> bernstein;
-    std::array<int, 4> ids{{-1, -1, -1, -1}};
 
     /**
      * @brief 将节点权重、导数偏置和插值基限制到支撑子区间。
@@ -309,39 +310,69 @@ inline std::shared_ptr<Problem::Constraints>
 buildSupportGroups(const Model& model, const std::vector<SupportPlane>& cover, GroupBuildMetrics& metrics,
                    const std::vector<unsigned char>* spans = nullptr) {
     auto data = std::make_shared<Problem::Constraints>();
-    std::map<std::tuple<int, double, double>, SupportRows> rows;
-    std::map<std::tuple<int, double, double, int>, int> ids;
+    constexpr size_t rows_per_span = 4;
+    struct Interval {
+        double begin, end;
+        std::array<int, rows_per_span> ids;
+    };
+    constexpr size_t typical_supports = 16;
+    data->groups.reserve(rows_per_span * model.basis.count);
+    std::vector<int> knots(model.basis.count, -1);
+    std::vector<Interval> intervals;
+    int span = -1;
     for (const auto& plane : cover) {
         if (spans && !(*spans)[plane.span]) {
             continue;
         }
-        const auto interval = std::make_tuple(plane.span, plane.begin, plane.end);
-        auto [entry, inserted] = rows.try_emplace(interval, model, plane);
-        auto& row = entry->second;
-        metrics.misses += inserted;
-        metrics.hits += !inserted;
+        if (span != plane.span) {
+            span = plane.span;
+            intervals.clear();
+        }
+        auto found = std::find_if(intervals.begin(), intervals.end(), [&](const Interval& row) {
+            return row.begin == plane.begin && row.end == plane.end;
+        });
+        const int count = plane.begin == plane.end ? 1 : rows_per_span;
+        if (found == intervals.end()) {
+            ++metrics.misses;
+            const SupportRows rows(model, plane);
+            Interval row{plane.begin, plane.end, {-1, -1, -1, -1}};
 
-        // 端点按参数去重，内部控制点保留所在子区间的编号。
+            // 整段端点用全局节点编号；段内端点仅与已见区间精确匹配，点约束只占一行。
 
-        const int count = plane.begin == plane.end ? 1 : 4;
-        for (int index = 0; index < count; ++index) {
-            int& id = row.ids[index];
-            if (id < 0) {
-                auto key = std::make_tuple(plane.span, plane.begin, plane.end, index);
+            for (int index = 0; index < count; ++index) {
+                int& id = row.ids[index];
+                int* knot = nullptr;
                 if (index == 0 || index == 3) {
                     const double position = index == 0 ? plane.begin : plane.end;
-                    key = position == 1 ? std::make_tuple(plane.span + 1, 0., 0., 0)
-                                        : std::make_tuple(plane.span, position, position, 0);
+                    if (position == 0 || position == 1) {
+                        knot = &knots[span + (position == 1)];
+                        id = *knot;
+                    } else {
+                        for (const auto& previous : intervals) {
+                            if (previous.begin == position || previous.end == position) {
+                                id = previous.ids[previous.begin == position ? 0 : 3];
+                                break;
+                            }
+                        }
+                    }
                 }
-                const auto [found, created] = ids.emplace(key, data->groups.size());
-                id = found->second;
-                if (created) {
-                    data->groups.push_back(row.makeGroup(model, plane.span, index));
+                if (id < 0) {
+                    id = int(data->groups.size());
+                    if (knot) {
+                        *knot = id;
+                    }
+                    data->groups.push_back(rows.makeGroup(model, span, index));
+                    data->groups.back().supports.reserve(typical_supports);
                 }
-            } else {
-                ++metrics.reuses;
             }
-            auto& supports = data->groups[id].supports;
+            intervals.push_back(row);
+            found = std::prev(intervals.end());
+        } else {
+            ++metrics.hits;
+            metrics.reuses += count;
+        }
+        for (int index = 0; index < count; ++index) {
+            auto& supports = data->groups[found->ids[index]].supports;
             supports.push_back({plane.normal, plane.bound});
             supports.back().obstacle = plane.obstacle;
         }
@@ -380,13 +411,18 @@ inline Problem::Problem(const Model& m, const std::vector<internal::detail::Supp
         basis_cache_misses += group_metrics.misses;
         group_lookup_reuses += group_metrics.reuses;
         StageTimer timer(settings.profile);
+        cubic::PruningWorkspace work;
         for (auto& g : data->groups) {
-            cubic::pruneProjectedSupports(g, m.x, o.max_offset, o.max_radius);
-            g.retained = std::stable_partition(g.supports.begin(), g.supports.end(),
-                                               [](const auto& p) {
-                                                   return !p.redundant;
-                                               }) -
-                         g.supports.begin();
+            cubic::pruneProjectedSupports(g, m.x, o.max_offset, o.max_radius, work);
+            work.redundant.clear();
+            for (const auto& support : g.supports) {
+                if (support.redundant) {
+                    work.redundant.push_back(support);
+                } else {
+                    g.supports[g.retained++] = support;
+                }
+            }
+            std::copy(work.redundant.begin(), work.redundant.end(), g.supports.begin() + g.retained);
             data->count += g.supports.size();
             data->retained += g.retained;
             for (size_t j = 0; j < g.retained; ++j) {
@@ -406,6 +442,7 @@ inline Problem::Problem(const Model& m, const std::vector<internal::detail::Supp
         return;
     }
     const auto initial = m.geometry();
+    cuts.reserve(m.basis.count - 1);
     for (int i = 0; i < m.basis.count - 1; ++i) {
         const double h = m.basis.breaks[i + 1] - m.basis.breaks[i];
         const V9 offset = pack(3 * (m.reference[i + 1] - m.reference[i]), Mat32::Zero()) -

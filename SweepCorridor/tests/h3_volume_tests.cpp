@@ -37,6 +37,11 @@ int main(){
   h3::JointPatch joint(m,geometry,2,length,options,1.,by_node[2]);
   const h3::V15 direction=.005*h3::V15::Random();h3::V15 gradient;h3::M15 hessian;
   joint.objective(direction,volume,.001,&gradient,&hessian);
+    h3::V15 fast_gradient;
+    h3::M15 fast_hessian;
+    assert(std::isfinite(joint.objective<false>(direction, volume, .001, &fast_gradient, &fast_hessian)));
+    assert((fast_gradient - gradient).norm() < 1e-13);
+    assert((fast_hessian - hessian).norm() < 1e-13);
   double joint_gradient_error=0,joint_hessian_error=0;
   for(int k=0;k<15;++k){auto plus=direction,minus=direction;plus[k]+=1e-6;minus[k]-=1e-6;h3::V15 gp,gm,vp,vm;
     const double fp=joint.objective(plus,volume,.001,&gp),fm=joint.objective(minus,volume,.001,&gm);
@@ -60,6 +65,18 @@ int main(){
   assert(std::abs(cc-cb)<1e-11&&(gc-gb).norm()<1e-10&&(hc-hb).norm()<1e-10);
   const h3::V15 search=.002*h3::V15::Random();const auto line=joint.prepareLine(direction,search,volume,.001);
   for(double alpha:{0.,.2,.7,1.})assert(std::abs(line.delta(alpha)-(joint.objective(direction+alpha*search,volume,.001)-ca))<1e-10);
+    // 复用上轮存储后必须重新计算步长、体积和全部障碍项。
+
+    auto storage = joint.prepareLine(direction, -search, volume, .001);
+    const auto recycled = joint.prepareLine(direction, search, volume, .001, std::move(storage.barrier));
+    assert(recycled.barrier.step == line.barrier.step);
+    for (double alpha : {.2, .7, 1.}) {
+        const double exact = line.delta(alpha);
+        assert(recycled.delta(alpha) == exact);
+        assert(recycled.sufficient(alpha, 0, exact + 1e-12));
+        assert(!recycled.sufficient(alpha, 0, exact - 1e-12));
+        assert(!recycled.sufficient(alpha, 2 * volume, 0));
+    }
   h3::OptimizerSettings settings;
   settings.refresh_rounds=0;
   settings.end_steps=0;

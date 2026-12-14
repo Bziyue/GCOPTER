@@ -121,6 +121,8 @@ template<int D> struct MapCover {
   double group_axis_limit=INFINITY;
   bool prefer_faces=false;
   std::vector<detail::SupportPlane> planes;
+  LazyMetricOrder::Workspace workspace;
+  std::vector<int> query_scratch;
   MapCover(const ObstacleIndex& m,const Bounds& b,const GeometryOptions& o,QueryCache& cache,
            CoverMetrics& t,Deadline& budget,bool profiling)
     :map(m),bounds(b),options(o),query_cache(cache),timings(t),metrics(t.primitives),deadline(budget),profile(profiling),voxel_half_width(m.voxelHalfWidth()){}
@@ -176,11 +178,9 @@ template<int D> struct MapCover {
       face_scale=(mm.rowwise().squaredNorm().array()+
                   longitudinal*longitudinal*normal.array().square()).sqrt().inverse();
     }
-    // Keep spatial groups intact while planes remove individual spheres.
-    // Bounds can discard/retain a whole group; only straddling groups need
-    // per-sphere predicates. The eager path scans group minima; the lazy path
-    // orders box lower bounds before computing individual metric priorities.
-    constexpr int block_size = 32;
+    // 空间包按下界延迟排序，只有跨界包需要逐个核验实体。
+
+    constexpr int block_size = ObstacleGroups::block_size;
     ObstacleGroups temporary;
     const ObstacleGroups* grouped;
     if (depth == 0 && query_cache.spans[p.span] >= 0)
@@ -189,10 +189,13 @@ template<int D> struct MapCover {
       temporary = obstacleGroups(ids, map);
       grouped = &temporary;
     }
-    auto blocks = grouped->blocks;
+    // 子片段只在父段候选耗尽后处理，递归时仅 failed 列表需要独立存储。
+
+    auto& blocks = workspace.blocks;
+    blocks = grouped->blocks;
     const bool uniform_radius = grouped->uniform_radius;
-    LazyMetricOrder lazy(blocks,ids,map,metric,cm,min_scale,pad,uniform_radius);
-    int next=lazy.next();
+    LazyMetricOrder lazy(workspace, ids, map, metric, cm, min_scale, pad, uniform_radius);
+    int next = lazy.next();
     std::vector<int> failed;
     while (next >= 0) {
       deadline.obstacle();
@@ -231,9 +234,10 @@ template<int D> struct MapCover {
                                       std::pow(longitudinal*normal.dot(radial),2));
         const double radial_support=map.supportExtent(id,radial);
         const double gap=radial.dot(delta)-radial_support-pad*radial.norm();
-        if(face*extent>=.98*gap) separated=separate(face_normal);
-        if(!separated) separated=separate(radial);
-        if(!separated) separated=separate(face_normal);
+        constexpr double face_preference = .98;
+        const bool face_first = face * extent >= face_preference * gap;
+        separated = face_first ? separate(face_normal) || separate(radial)
+                               : separate(radial) || separate(face_normal);
       } else separated=separate(radial);
       if (!separated) {
         const V2 rhs = transform * delta;
@@ -278,13 +282,18 @@ template<int D> struct MapCover {
             continue;
           }
           if (projection + extent - min_support - pad >= h - guard) {
-            for (auto bits = b.alive; bits; bits &= bits - 1) {
-              const int j = b.begin + __builtin_ctzll(bits);
-              const auto& other = map.obstacles()[ids[j]];
-              ++metrics.obstacle_pairs;
-              if (n.dot(other.center) - (voxel_half_width>0 ? voxel_support : other.radius) - pad >= h)
-                b.alive &= ~(1ull << (j - b.begin));
-            }
+              // 跨界包仍逐个检查原始实体，只合并已证实位于分离面外的位掩码。
+
+              unsigned long long removed = 0;
+              for (auto bits = b.alive; bits; bits &= bits - 1) {
+                  const int index = b.begin + __builtin_ctzll(bits);
+                  const auto& other = map.obstacles()[ids[index]];
+                  ++metrics.obstacle_pairs;
+                  const double support = voxel_half_width > 0 ? voxel_support : other.radius;
+                  const bool outside = n.dot(other.center) - support - pad >= h;
+                  removed |= outside ? bits & -bits : 0;
+              }
+              b.alive &= ~removed;
           }
           if(before!=b.alive)lazy.changed(int(block_id));
         }
@@ -314,14 +323,18 @@ template<int D> struct MapCover {
       for(int axis=0;axis<3;++axis){limit(part,Vec3::Unit(axis),box.bounds.upper[axis]);limit(part,-Vec3::Unit(axis),-box.bounds.lower[axis]);}
     }
   }
-  void obstaclesForSpan(const Patch& p,const CoverLayout& layout) {
-    const auto& span=layout.spans[p.span];
-    const double pad=options.robot_radius+options.safety_margin+options.certificate_margin;
-    ++timings.reused_cover_spans;
-    StageTimer timer(profile);std::vector<int> scratch;
-    const auto& ids=query_cache.query(p.span,span.lower-Vec3::Constant(pad),span.upper+Vec3::Constant(pad),map,scratch);
-    timings.query_ms+=timer.elapsed();timer.restart();pairCuts(p,ids,0);timings.separation_ms+=timer.elapsed();
-  }
+    void obstaclesForSpan(const Patch& patch, const CoverLayout& layout) {
+        const auto& span = layout.spans[patch.span];
+        const double pad = options.robot_radius + options.safety_margin + options.certificate_margin;
+        ++timings.reused_cover_spans;
+        StageTimer timer(profile);
+        const auto& ids = query_cache.query(patch.span, span.lower - Vec3::Constant(pad),
+                                            span.upper + Vec3::Constant(pad), map, query_scratch);
+        timings.query_ms += timer.elapsed();
+        timer.restart();
+        pairCuts(patch, ids, 0);
+        timings.separation_ms += timer.elapsed();
+    }
   void build(const Geometry& g,const CoverLayout& layout) {
     StageTimer total(profile);
     for(int i=0;i<int(g.pieces());++i) {

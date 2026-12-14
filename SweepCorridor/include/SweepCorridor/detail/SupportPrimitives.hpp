@@ -138,7 +138,7 @@ inline bool exactSupportJets(const std::vector<Support>& supports, std::size_t c
         const auto& plane = supports[id];
         const Vec3 projection = plane.project(disk);
         const double slack = projection[0] * projection[0] - projection.tail<2>().squaredNorm();
-        if (projection[0] <= 0 || slack <= 0) {
+        if (!(projection[0] > 0 && slack > 0) || !std::isfinite(slack)) {
             return false;
         }
         if constexpr (WithValue) {

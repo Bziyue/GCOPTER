@@ -633,7 +633,6 @@ inline Model Model::fromSeed(const std::vector<Vec3>& seed, double spacing, cons
 inline void Model::initializeRadii(const ObstacleIndex& index, const Bounds& bounds,
                                    const GeometryOptions& options, double fraction) {
     const double pad = options.robot_radius + options.safety_margin + options.certificate_margin;
-    std::vector<int> ids;
     for (int node = 0; node < basis.count; ++node) {
         const auto& center = reference[node];
         double radius =
@@ -643,9 +642,11 @@ inline void Model::initializeRadii(const ObstacleIndex& index, const Bounds& bou
         // 查询半径要加回净空，以免漏掉可能收紧半径的障碍。
 
         const double reach = radius + pad;
-        index.query(center - Vec3::Constant(reach), center + Vec3::Constant(reach), ids);
-        for (int id : ids) {
-            radius = std::min(radius, index.pointDistance(id, center) - pad);
+        if (reach > 0) {
+            const double distance = index.nearestDistance(center, reach);
+            if (distance < reach) {
+                radius = std::min(radius, distance - pad);
+            }
         }
 
         setRadius(node, std::max(initialFloor(options), fraction * radius));

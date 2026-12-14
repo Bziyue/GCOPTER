@@ -58,6 +58,7 @@ struct GlobalNewton {
     std::array<Anchor, 2> anchors;
     Eigen::VectorXd gradient, step, volume_gradient, inverse_volume, next;
     BlockTridiagonal hessian;
+    LineModel line;
     double volume = 0, cap = 0, anchor_cost = 0, discount = 0, decrement = 0;
 
     /**
@@ -146,7 +147,7 @@ struct GlobalNewton {
      * @return 接受试探状态时为真，失败不写回节点或锚点。
      */
     bool search(double mu, double anchor_mu) {
-        const auto line = problem.prepareLine(values, step, mu);
+        line = problem.prepareLine(values, step, mu, std::move(line));
         double alpha = std::min(line.step, capStep(model, values, step));
         ++metrics.feasible_scans;
         metrics.boundary_support_rows += metrics.active_constraints;

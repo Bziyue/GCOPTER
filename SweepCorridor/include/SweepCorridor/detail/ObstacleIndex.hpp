@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
@@ -188,35 +189,89 @@ inline int ObstacleIndex::build(int begin, int end) {
       nodes_[id].lower=nodes_[left].lower.cwiseMin(nodes_[right].lower);
       nodes_[id].upper=nodes_[left].upper.cwiseMax(nodes_[right].upper);
     }
+  } else {
+    // 查询先访问右子树；叶内反排使任意子树均可逆序连续输出。
+
+    std::reverse(order_.begin() + begin, order_.begin() + end);
   }
   return id;
 }
-inline void ObstacleIndex::query(const Vec3& lower, const Vec3& upper,
-                          std::vector<int>& ids) const {
-  ids.clear();
-  if (nodes_.empty()) return;
-  // Balanced median BVH over at most INT_MAX/2 leaves needs <64 stack entries.
-  std::array<int, 64> stack{};
-  int size = 1;
-  stack[0] = 0;
-  while (size) {
-    const auto& n = nodes_[stack[--size]];
-    if ((n.lower.array() > upper.array()).any() ||
-        (n.upper.array() < lower.array()).any())
-      continue;
-    if (n.left < 0) {
-      for (int k = n.begin; k < n.end; ++k) {
-        int id = order_[k];
-        const auto& s = obstacles_[id];
-        if ((s.center.array() - s.radius <= upper.array()).all() &&
-            (s.center.array() + s.radius >= lower.array()).all())
-          ids.push_back(id);
-      }
-    } else {
-      stack[size++] = n.left;
-      stack[size++] = n.right;
+
+inline double ObstacleIndex::nearestDistance(const Vec3& point, double limit) const {
+    if (nodes_.empty()) {
+        return limit;
     }
-  }
+    const auto lowerBound = [&](int id) {
+        const auto& node = nodes_[id];
+        return (node.lower - point).cwiseMax(point - node.upper).maxCoeff();
+    };
+    const double guard = 64 * std::numeric_limits<double>::epsilon() *
+                         std::max({1., limit, point.cwiseAbs().maxCoeff(),
+                                   nodes_.front().lower.cwiseAbs().maxCoeff(),
+                                   nodes_.front().upper.cwiseAbs().maxCoeff()});
+    struct Candidate {
+        int id;
+        double lower;
+    };
+    std::array<Candidate, 64> stack;
+    int size = 1;
+    stack[0] = {0, lowerBound(0)};
+    while (size) {
+        const auto current = stack[--size];
+        if (current.lower > limit + guard) {
+            continue;
+        }
+        const auto& node = nodes_[current.id];
+        if (node.left < 0) {
+            for (int index = node.begin; index < node.end; ++index) {
+                limit = std::min(limit, pointDistance(order_[index], point));
+            }
+            continue;
+        }
+
+        // 外接盒的无穷范数距离不超过实体欧氏距离，先访问较近子树以收紧上限。
+
+        const Candidate left{node.left, lowerBound(node.left)};
+        const Candidate right{node.right, lowerBound(node.right)};
+        const bool left_first = left.lower < right.lower;
+        stack[size++] = left_first ? right : left;
+        stack[size++] = left_first ? left : right;
+    }
+    return limit;
+}
+
+inline void ObstacleIndex::query(const Vec3& lower, const Vec3& upper, std::vector<int>& ids) const {
+    ids.clear();
+    if (nodes_.empty()) {
+        return;
+    }
+    // 平衡二分树的实体数不超过 INT_MAX/2，深度优先遍历所需栈深小于 64。
+
+    std::array<int, 64> stack;
+    int size = 1;
+    stack[0] = 0;
+    while (size) {
+        const auto& node = nodes_[stack[--size]];
+        if ((node.lower.array() > upper.array()).any() || (node.upper.array() < lower.array()).any()) {
+            continue;
+        }
+        if ((node.lower.array() >= lower.array()).all() && (node.upper.array() <= upper.array()).all()) {
+            ids.insert(ids.end(), std::make_reverse_iterator(order_.begin() + node.end),
+                       std::make_reverse_iterator(order_.begin() + node.begin));
+        } else if (node.left < 0) {
+            for (int index = node.end - 1; index >= node.begin; --index) {
+                const int id = order_[index];
+                const auto& sphere = obstacles_[id];
+                if ((sphere.center.array() - sphere.radius <= upper.array()).all() &&
+                    (sphere.center.array() + sphere.radius >= lower.array()).all()) {
+                    ids.push_back(id);
+                }
+            }
+        } else {
+            stack[size++] = node.left;
+            stack[size++] = node.right;
+        }
+    }
 }
 
 }

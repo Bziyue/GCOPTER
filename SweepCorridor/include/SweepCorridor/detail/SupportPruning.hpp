@@ -5,6 +5,20 @@
 #include <algorithm>
 
 namespace SweepCorridor::internal::cubic {
+/** 同一问题内复用凸包存储，临时标记和支撑副本不得跨组生效。 */
+struct PruningWorkspace {
+    struct Point {
+        Eigen::Vector2d projected;
+        Vec3 world;
+        int id;
+    };
+    std::vector<Point> points, hull;
+    std::vector<unsigned char> vertex;
+    std::vector<Support> redundant;
+    bool cached = false;
+    Mat32 last_map, last_basis;
+};
+
 /**
  * @brief 将投影凸组合的剩余法向拉回三维，给出原变量域上的充分证明。
  * @param group 含固定形状偏置的控制圆盘支撑组。
@@ -34,29 +48,38 @@ inline bool provesRedundancy(const SupportGroup& group, const Vec3& residual, co
  * @param x 按节点连续存放的六维状态（米）。
  * @param max_offset 正的参考中心偏移上限（米）。
  * @param max_radius 正的截面半径上限（米）。
+ * @param[in,out] work 本次构造独占的工作区。
  * @return 无返回值；仅标记可证冗余行，退化或证据不足时保留原行。
  */
 inline void pruneProjectedSupports(SupportGroup& group, const Eigen::VectorXd& x, double max_offset,
-                                   double max_radius) {
+                                   double max_radius, PruningWorkspace& work) {
     if (group.supports.size() < 4) {
         return;
     }
-    Eigen::Matrix3d gram = Eigen::Matrix3d::Zero();
-    for (int k = 0; k < group.count; ++k) {
-        gram.noalias() += group.maps[k] * group.maps[k].transpose();
+    // 相邻单节点组共用同一标架，复用完全相同的特征基，避免改变凸包择边次序。
+
+    Mat32 basis;
+    if (group.count == 1 && work.cached && group.maps[0] == work.last_map) {
+        basis = work.last_basis;
+    } else {
+        Eigen::Matrix3d gram = Eigen::Matrix3d::Zero();
+        for (int index = 0; index < group.count; ++index) {
+            gram.noalias() += group.maps[index] * group.maps[index].transpose();
+        }
+        const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eigen(gram);
+        basis = eigen.eigenvectors().rightCols<2>();
+        if (group.count == 1) {
+            work.cached = true;
+            work.last_map = group.maps[0];
+            work.last_basis = basis;
+        }
     }
-    const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eigen(gram);
-    const Eigen::Matrix<double, 3, 2> basis = eigen.eigenvectors().rightCols<2>();
     const Vec3 proof_center = group.geometry(x).head<3>();
     const Vec3 shift = group.reference.head<3>() - proof_center;
 
-    struct Point {
-        Eigen::Vector2d projected;
-        Vec3 world;
-        int id;
-    };
-
-    std::vector<Point> points;
+    using Point = PruningWorkspace::Point;
+    auto& points = work.points;
+    points.clear();
     points.reserve(group.supports.size() + 1);
     for (const auto& p : group.supports) {
         const double gap = p.bound - p.normal.dot(proof_center);
@@ -71,7 +94,6 @@ inline void pruneProjectedSupports(SupportGroup& group, const Eigen::VectorXd& x
 
     // 加入极点原点，构造下、上两条单调凸链。
 
-    const auto original = points;
     points.push_back({Eigen::Vector2d::Zero(), Vec3::Zero(), -1});
     std::sort(points.begin(), points.end(), [](const Point& a, const Point& b) {
         return std::make_tuple(a.projected[0], a.projected[1], a.id) <
@@ -80,7 +102,8 @@ inline void pruneProjectedSupports(SupportGroup& group, const Eigen::VectorXd& x
     auto cross = [](const Eigen::Vector2d& a, const Eigen::Vector2d& b) {
         return a[0] * b[1] - a[1] * b[0];
     };
-    std::vector<Point> hull;
+    auto& hull = work.hull;
+    hull.clear();
     hull.reserve(points.size() * 2);
     for (const auto& p : points) {
         while (hull.size() > 1 && cross(hull.back().projected - hull[hull.size() - 2].projected,
@@ -102,7 +125,8 @@ inline void pruneProjectedSupports(SupportGroup& group, const Eigen::VectorXd& x
         return;
     }
     hull.pop_back();
-    std::vector<bool> vertex(group.supports.size(), false);
+    auto& vertex = work.vertex;
+    vertex.assign(group.supports.size(), false);
     for (const auto& p : hull) {
         if (p.id >= 0) {
             vertex[p.id] = true;
@@ -111,8 +135,8 @@ inline void pruneProjectedSupports(SupportGroup& group, const Eigen::VectorXd& x
 
     // 只使用永久保留的凸包顶点作为证据，禁止循环依赖。
 
-    for (const auto& p : original) {
-        if (vertex[p.id]) {
+    for (const auto& p : points) {
+        if (p.id < 0 || vertex[p.id]) {
             continue;
         }
         for (size_t edge = 0; edge < hull.size(); ++edge) {
@@ -134,5 +158,12 @@ inline void pruneProjectedSupports(SupportGroup& group, const Eigen::VectorXd& x
             }
         }
     }
+}
+
+/** @brief 单组独立剪枝，使用临时工作区。 */
+inline void pruneProjectedSupports(SupportGroup& group, const Eigen::VectorXd& state, double max_offset,
+                                   double max_radius) {
+    PruningWorkspace work;
+    pruneProjectedSupports(group, state, max_offset, max_radius, work);
 }
 } // namespace SweepCorridor::internal::cubic

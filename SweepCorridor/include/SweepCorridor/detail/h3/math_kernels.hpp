@@ -51,6 +51,62 @@ inline Map worldMap(const Mat32& frame, double center_weight = 1) {
     return result;
 }
 
+using M9 = Eigen::Matrix<double, worldSize, worldSize>;
+
+/**
+ * @brief 计算 HJ，按中心与对称半径三列分别展开，省略标架映射中的零块。
+ * @param curvature 世界控制圆盘的九维曲率。
+ * @param frame 已含形状权重的截面标架。
+ * @param center_weight 中心插值权重。
+ * @return 九行六列乘积，不要求标架正交。
+ */
+inline Map projectColumns(const M9& curvature, const Mat32& frame, double center_weight) {
+    Map product;
+    product.leftCols<3>() = center_weight * curvature.leftCols<3>();
+    product.rightCols<3>().setZero();
+    for (int axis = 0; axis < spatialSize; ++axis) {
+        product.col(radiusXX) += curvature.col(worldAxisU + axis) * frame(axis, 0);
+        product.col(radiusXY) += curvature.col(worldAxisU + axis) * frame(axis, 1);
+        product.col(radiusYY) += curvature.col(worldAxisV + axis) * frame(axis, 1);
+    }
+    for (int axis = 0; axis < spatialSize; ++axis) {
+        product.col(radiusXY) += curvature.col(worldAxisV + axis) * frame(axis, 0);
+    }
+    return product;
+}
+
+/**
+ * @brief 计算 JᵀP；交叉块的左右标架可以不同。
+ * @tparam Nested 是否对应原先不显式存储右乘结果的嵌套乘积。
+ * @param frame 已含形状权重的左标架。
+ * @param center_weight 左节点中心权重。
+ * @param product 右侧映射的九行六列乘积。
+ * @return 六维节点块，非对角块不作对称化。
+ */
+template <bool Nested = false>
+inline Block projectRows(const Mat32& frame, double center_weight, const Map& product) {
+    Block block;
+    block.topRows<3>() = center_weight * product.topRows<3>();
+    for (int col = 0; col < stateSize; ++col) {
+        const auto first = product.col(col).segment<3>(worldAxisU);
+        const auto second = product.col(col).tail<3>();
+        const Vec3 xx = frame.col(0).cwiseProduct(first);
+        const Vec3 yy = frame.col(1).cwiseProduct(second);
+        const Vec3 left = frame.col(1).cwiseProduct(first);
+        const Vec3 right = frame.col(0).cwiseProduct(second);
+        // 保留稠密乘积的四列分组累加次序，减少近活动约束对舍入误差的放大。
+
+        constexpr int packet_columns = 4;
+        block(radiusXX, col) = Nested && col >= packet_columns ? xx[1] + (xx[0] + xx[2])
+                                                               : xx[0] + xx[1] + xx[2];
+        block(radiusYY, col) = yy[0] + yy[1] + yy[2];
+        block(radiusXY, col) = !Nested && col < packet_columns
+            ? (left[1] + right[0]) + (left[0] + left[2] + right[1]) + right[2]
+            : left[0] + left[1] + left[2] + right[0] + right[1] + right[2];
+    }
+    return block;
+}
+
 struct GaussPoint {
     double position, weight;
 };
@@ -352,6 +408,21 @@ struct LineModel {
     double linear = 0, quadratic = 0, step = 1;
 
     double limit = INFINITY;
+
+    /**
+     * @brief 清空旧方向的可行域和障碍项，保留分配容量。
+     * @param constraints 支撑与推进锥行数。
+     * @param nodes 参与优化的节点数，每个节点含面积、两侧半径及偏移球。
+     */
+    void reset(size_t constraints, size_t nodes) {
+        constexpr size_t terms_per_node = 4;
+        terms.clear();
+        terms.reserve(constraints + terms_per_node * nodes);
+        limit = INFINITY;
+        step = 1;
+        linear = 0;
+        quadratic = 0;
+    }
 
     /**
      * @brief 按起点松弛归一化对数项，并按需裁剪步长。

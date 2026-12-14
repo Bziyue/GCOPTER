@@ -29,7 +29,13 @@ template<int D,class V> inline Curve<D,V> restrictCurve(Curve<D,V> p,double a,do
   if(a>0) p=split<D>(p,a/b).second;
   return p;
 }
-inline double binomial(int n,int k) { double v=1;for(int j=1;j<=k;++j) v*=double(n+1-j)/j;return v; }
+inline constexpr double binomial(int degree, int index) {
+    double coefficient = 1;
+    for (int factor = 1; factor <= index; ++factor) {
+        coefficient *= double(degree + 1 - factor) / factor;
+    }
+    return coefficient;
+}
 struct Geometry {
   static constexpr int degree=3;
   std::vector<double> breaks;
