@@ -127,6 +127,7 @@ void verifyAndExport(const sc::Result& result, const std::vector<sc::Vec3>& seed
     writeGeometry(geometry, output / "corridor.csv");
     writeGeometry(core, output / "core.csv");
     report << ",\"obstacle_audit\":true,\"c1_error\":" << error
+           << ",\"anchor_begin\":" << begin << ",\"anchor_end\":" << end
            << ",\"jacobian_relative_lower_bound\":" << cert.cone_relative_margin
            << ",\"core_swept_volume\":" << sweptVolume(core)
            << ",\"swept_volume\":" << sweptVolume(geometry)

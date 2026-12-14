@@ -180,6 +180,13 @@ struct GridRun {
         if (!model.x.allFinite() || !certified(model.geometry())) {
             return false;
         }
+        // 二分会把原段内截面提升为受物理半轴界约束的新节点。
+
+        for (int node = 1; node < model.basis.count; node += 2) {
+            if (!validSemiAxes(model.sectionAxes(model.x, node), context.options)) {
+                return false;
+            }
+        }
         cache.spans.clear();
         layout = makeLayout();
         return true;

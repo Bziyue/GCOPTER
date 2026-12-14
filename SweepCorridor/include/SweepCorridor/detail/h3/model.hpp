@@ -53,7 +53,7 @@ struct OptimizerSettings {
     }
 
     bool refresh_shape = true;
-    double refresh_fraction = .10;
+    double refresh_fraction = .30;
     static constexpr double joint_multiplier = 2.4, end_multiplier = .8;
 
     /**
@@ -124,6 +124,8 @@ struct Model {
 
     std::vector<Vec3> reference;
     std::vector<Mat32> frames;
+    // 全局膨胀只用六维节点；最后的联合阶段才分配法向分量。
+    std::vector<Eigen::Vector2d> tilts;
     std::vector<V9> jets;
     std::vector<std::array<Sample, volumeRule.size()>> quadrature;
     Eigen::VectorXd x;
@@ -257,14 +259,37 @@ public:
     }
 
     /**
+     * @brief 计算固定参考标架的正向单位法向，不随倾斜变量改变。
+     * @param node 有效的零基节点编号。
+     * @return 用于两个法向自由度的世界单位向量。
+     */
+    Vec3 referenceNormal(int node) const {
+        const auto& frame = frames[node];
+        return frame.col(0).cross(frame.col(1)).normalized();
+    }
+
+    /**
+     * @brief 合成实际截面；六维全局阶段的法向增量恒为零。
+     * @param values 按节点连续存放的六维状态（米）。
+     * @param node 有效的零基节点编号。
+     * @return 世界截面映射矩阵（米）。
+     */
+    Mat32 sectionAxes(const Eigen::VectorXd& values, int node) const {
+        Mat32 axes = frames[node] * radiusMatrix(values.segment<stateSize>(stateOffset(node)));
+        if (!tilts.empty()) {
+            axes.noalias() += referenceNormal(node) * tilts[node].transpose();
+        }
+        return axes;
+    }
+
+    /**
      * @brief 合成参考中心、偏移和截面两列轴向量。
      * @param values 按节点连续存放的六维状态（米）。
      * @param i 有效的零基节点编号。
      * @return 世界坐标下九维控制圆盘（米）。
      */
     V9 node(const Eigen::VectorXd& values, int i) const {
-        return pack(reference[i] + values.segment<3>(stateOffset(i)),
-                    frames[i] * radiusMatrix(values.segment<stateSize>(stateOffset(i))));
+        return pack(reference[i] + values.segment<3>(stateOffset(i)), sectionAxes(values, i));
     }
 
     /**
@@ -494,6 +519,50 @@ struct SeedArc {
         }
         return tangent;
     }
+
+    /**
+     * @brief 给反平行折返生成局部正则初猜；不改种子、弧长或查询域。
+     * @param distance 当前节点的原折线弧长（米）。
+     * @param edge 所在边号，须与弧长一致。
+     * @param reach 正的平滑半窗上限（米）。
+     * @param[in,out] center 原参考中心；仅在折返窗内替换（米）。
+     * @param[in,out] tangent 原单位切向；替换时与绕行曲线同向。
+     * @return 无返回值；离散化及自然导数重建后仍须通过完整认证。
+     */
+    void roundReversal(double distance, int edge, double reach, Vec3& center, Vec3& tangent) const {
+        constexpr double reversalTolerance = 1e-10;
+        const int corner = edge + (distance - arc[edge] > arc[edge + 1] - distance);
+        if (corner == 0 || corner + 1 == int(seed.size())) {
+            return;
+        }
+
+        // 相邻尖点各占至多半条边，因而只需检查最近的顶点。
+
+        const double incoming = arc[corner] - arc[corner - 1];
+        const double outgoing = arc[corner + 1] - arc[corner];
+        const double window = std::min(reach, .5 * std::min(incoming, outgoing));
+        const double offset = distance - arc[corner];
+        if (std::abs(offset) >= window) {
+            return;
+        }
+        const Vec3 along = (seed[corner] - seed[corner - 1]).normalized();
+        const Vec3 next = (seed[corner + 1] - seed[corner]).normalized();
+        if ((along + next).squaredNorm() > reversalTolerance * reversalTolerance) {
+            return;
+        }
+
+        // 轴向偶多项式在两端接回原边，横向奇多项式在窗心给出非零速度。
+
+        const Vec3 lateral = along.unitOrthogonal();
+        const double parameter = offset / window;
+        const double squared = parameter * parameter;
+        const double axial = (3 + 6 * squared - squared * squared) / 8;
+        const double side = parameter * (1 - squared) * (1 - squared);
+        const double axialRate = parameter * (3 - squared) / 2;
+        const double sideRate = (1 - squared) * (1 - 5 * squared);
+        center = seed[corner] + window * (side * lateral - axial * along);
+        tangent = (sideRate * lateral - axialRate * along).normalized();
+    }
 };
 
 /**
@@ -534,8 +603,9 @@ inline Model Model::sampleSeed(const std::vector<Vec3>& seed, double spacing, do
         throw std::invalid_argument("invalid Hermite knots");
     }
     Model out(std::move(breaks));
-    // 逐节点平行移动右手标架；窗口内严重折返时采用原边切向。
+    // 先消除反平行尖点的零速，再逐节点平行移动右手标架。
 
+    const double reversalReach = 2 * std::max(spacing, smoothing);
     Vec3 previous = Vec3::Zero();
     Vec3 axis = Vec3::Zero();
     for (int node = 0; node < out.basis.count; ++node) {
@@ -549,7 +619,8 @@ inline Model Model::sampleSeed(const std::vector<Vec3>& seed, double spacing, do
             const double fraction = (distance - path.arc[edge]) / (path.arc[edge + 1] - path.arc[edge]);
             out.reference[node] = seed[edge] + fraction * (seed[edge + 1] - seed[edge]);
         }
-        const Vec3 tangent = path.smoothTangent(distance, edge, smoothing);
+        Vec3 tangent = path.smoothTangent(distance, edge, smoothing);
+        path.roundReversal(distance, edge, reversalReach, out.reference[node], tangent);
         if (!node) {
             axis = tangent.unitOrthogonal();
         } else {

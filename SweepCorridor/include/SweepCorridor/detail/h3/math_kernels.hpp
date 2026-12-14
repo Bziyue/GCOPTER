@@ -10,13 +10,37 @@ using cubic::shape;
 using cubic::V9;
 inline constexpr int stateSize = 6, worldSize = 9, spatialSize = 3;
 inline constexpr int shapeSize = worldSize - spatialSize;
-inline constexpr int pairSize = 2 * stateSize, jointSize = stateSize + worldSize;
+inline constexpr int tiltSize = 2, jointNodeSize = stateSize + tiltSize;
+inline constexpr int pairSize = 2 * stateSize, jointSize = jointNodeSize + worldSize;
 inline constexpr int radiusXX = 3, radiusXY = 4, radiusYY = 5;
 inline constexpr int worldAxisU = 3, worldAxisV = 6, centerJet = 3;
 inline constexpr double boundaryFraction = .99;
 using State = Eigen::Matrix<double, stateSize, 1>;
 using Block = Eigen::Matrix<double, stateSize, stateSize>;
 using Map = Eigen::Matrix<double, worldSize, stateSize>;
+using JointNode = Eigen::Matrix<double, jointNodeSize, 1>;
+using JointMap = Eigen::Matrix<double, worldSize, jointNodeSize>;
+using JointVector = Eigen::Matrix<double, jointSize, 1>;
+using JointMatrix = Eigen::Matrix<double, jointSize, jointSize>;
+
+/**
+ * @brief 在实际世界标架中用两个二阶正定判据核实半轴界。
+ * @param axes 含法向倾斜的两列半轴映射（米）。
+ * @param options 已校验的半径上下界（米）。
+ * @return 两个奇异值严格在界内才为真；舍入不确定时拒绝。
+ */
+inline bool validSemiAxes(const Mat32& axes, const GeometryOptions& options) {
+    constexpr double roundoff = 64 * std::numeric_limits<double>::epsilon();
+    const Eigen::Matrix2d gram = axes.transpose() * axes;
+    const double guard = roundoff * gram.trace();
+    const double minimum = options.min_radius * options.min_radius + guard;
+    const double maximum = options.max_radius * options.max_radius - guard;
+    const auto positive = [](const Eigen::Matrix2d& matrix) {
+        return matrix(0, 0) > 0 && matrix.determinant() > 0;
+    };
+    return positive(gram - minimum * Eigen::Matrix2d::Identity()) &&
+           positive(maximum * Eigen::Matrix2d::Identity() - gram);
+}
 
 /** @brief 定位连续节点状态中的中心首分量。
  * @param node 从零开始的有效节点编号。

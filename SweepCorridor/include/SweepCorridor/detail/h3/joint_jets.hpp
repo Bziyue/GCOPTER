@@ -33,8 +33,6 @@ struct HermitePatch {
     }
 };
 
-using V15 = Eigen::Matrix<double, jointSize, 1>;
-using M15 = Eigen::Matrix<double, jointSize, jointSize>;
 using NodalGroup = Group;
 
 struct JointPatch {
@@ -43,6 +41,8 @@ struct JointPatch {
     const GeometryOptions& options;
     State value;
     Mat32 frame;
+    Vec3 normal;
+    Eigen::Vector2d tilt;
 
     struct Sample {
         V9 value;
@@ -72,13 +72,13 @@ struct JointPatch {
     std::array<Sample, 2 * volumeRule.size()> samples;
     int sample_count = 0;
     std::vector<Group> groups;
-    V15 energy_gradient = V15::Zero();
-    M15 energy_hessian = M15::Zero();
+    JointVector energy_gradient = JointVector::Zero();
+    JointMatrix energy_hessian = JointMatrix::Zero();
     double old_volume = 0;
     size_t support_count = 0;
 
     /**
-     * @brief 预装配一个节点的六维状态与九维导数联合问题。
+     * @brief 预装配六维节点、两维倾斜与九维共享导数的联合问题。
      * @param m 节点与共享导数一致的世界几何模型。
      * @param geometry 与节点布局对应的世界分段几何（米）。
      * @param node 有效的零基全局节点编号。
@@ -92,8 +92,11 @@ struct JointPatch {
     JointPatch(const Model& m, const Geometry& geometry, int node, double length, const GeometryOptions& o,
                double factor, const std::vector<const NodalGroup*>& shared, bool defer_refresh = false)
         : patch(m, geometry, node), model(m), options(o), value(m.x.segment<stateSize>(stateOffset(node))),
-          frame(m.frames[node]) {
-        const Map j = m.jacobian(node);
+          frame(m.frames[node]), normal(m.referenceNormal(node)) {
+        JointMap mapping = JointMap::Zero();
+        mapping.leftCols<stateSize>() = m.jacobian(node);
+        mapping.block<3, 1>(worldAxisU, stateSize) = normal;
+        mapping.block<3, 1>(worldAxisV, stateSize + 1) = normal;
         energy_weights.head<3>().setConstant(OptimizerSettings::center_energy);
         energy_weights.tail<shapeSize>().setConstant(OptimizerSettings::shape_energy);
         for (int span = patch.begin; span < patch.end; ++span) {
@@ -112,16 +115,12 @@ struct JointPatch {
 
             // 按局部标架拉回形状曲率，保留值与导数的交叉项。
 
-            const Eigen::Matrix2d gram = frame.transpose() * frame;
-            Eigen::Matrix3d shape_gram;
-            shape_gram << gram(0, 0), gram(0, 1), 0, gram(0, 1), gram.trace(), gram(0, 1), 0, gram(0, 1),
-                gram(1, 1);
-            energy_hessian.topLeftCorner<3, 3>().diagonal().array() += nn * energy_weights[0];
-            energy_hessian.block<3, 3>(radiusXX, radiusXX) += nn * energy_weights[worldAxisU] * shape_gram;
-            energy_hessian.bottomRightCorner<9, 9>().diagonal() += jj * energy_weights;
-            const Map cross = nj * energy_weights.asDiagonal() * j;
-            energy_hessian.topRightCorner<6, 9>() += cross.transpose();
-            energy_hessian.bottomLeftCorner<9, 6>() += cross;
+            const JointMap weighted = energy_weights.asDiagonal() * mapping;
+            energy_hessian.topLeftCorner<jointNodeSize, jointNodeSize>().noalias() +=
+                nn * mapping.transpose() * weighted;
+            energy_hessian.bottomRightCorner<worldSize, worldSize>().diagonal() += jj * energy_weights;
+            energy_hessian.topRightCorner<jointNodeSize, worldSize>() += nj * weighted.transpose();
+            energy_hessian.bottomLeftCorner<worldSize, jointNodeSize>() += nj * weighted;
             for (const auto& point : volumeRule) {
                 auto& sample = samples[sample_count++];
                 const auto basis = bernstein(point.position, h);
@@ -163,6 +162,10 @@ struct JointPatch {
      */
     void refresh(const Geometry& geometry) {
         value = model.x.segment<stateSize>(stateOffset(patch.node));
+        tilt.setZero();
+        if (!model.tilts.empty()) {
+            tilt = model.tilts[patch.node];
+        }
         energy_gradient.setZero();
         auto evaluate = [&](int span, const Eigen::Vector4d& weights) -> V9 {
             V9 result = V9::Zero();
@@ -181,7 +184,7 @@ struct JointPatch {
             gn += row.weight * row.node * second;
             gj += row.weight * row.jet * second;
         }
-        energy_gradient.head<stateSize>() = pull(energy_weights.cwiseProduct(gn));
+        energy_gradient.head<jointNodeSize>() = pull(energy_weights.cwiseProduct(gn));
         energy_gradient.tail<worldSize>() = energy_weights.cwiseProduct(gj);
         energy_gradient.head<3>() +=
             2 * OptimizerSettings::offset_weight * model.basis.weight(patch.node) * value.head<3>();
@@ -196,30 +199,67 @@ struct JointPatch {
             s.value = evaluate(s.span, s.basis);
             s.tangent = evaluate(s.span, s.first).head<3>();
         }
-        old_volume = volume(V15::Zero());
+        old_volume = volume(JointVector::Zero());
     }
 
     /**
-     * @brief 将六维节点增量推送到世界几何通道。
-     * @param d 已缩放的局部变量增量（米）。
+     * @brief 将八维节点增量推送到世界几何通道，不混入共享导数。
+     * @param delta 已缩放的局部变量增量（米）。
      * @return 九维控制圆盘增量（米），不含参考中心。
      */
-    V9 nodeDirection(const State& d) const {
-        return pack(d.head<3>(), frame * radiusMatrix(d));
+    V9 nodeDirection(const JointVector& delta) const {
+        const Mat32 axes = frame * radiusMatrix(delta.head<stateSize>()) +
+                           normal * delta.segment<tiltSize>(stateSize).transpose();
+        return pack(delta.head<3>(), axes);
+    }
+
+    /**
+     * @brief 求自由端面带符号的未归一化间隙及其联合微分。
+     * @param axes 当前两列实际截面向量（米）。
+     * @param offset 相对种子端点的位移（米）。
+     * @param[out] gradient 可选的八维节点梯度；仅在端点调用。
+     * @return 非负表示位移处于允许侧，省略正的法向模长。
+     */
+    double capSlack(const Mat32& axes, const Vec3& offset, JointNode* gradient = nullptr) const {
+        const double sign = patch.node ? 1. : -1.;
+        const Vec3 area = axes.col(0).cross(axes.col(1));
+        if (gradient) {
+            Mat32 derivative;
+            derivative.col(0) = axes.col(1).cross(offset);
+            derivative.col(1) = offset.cross(axes.col(0));
+            *gradient = sign * pull(pack(area, derivative));
+        }
+        return sign * area.dot(offset);
+    }
+
+    /**
+     * @brief 复核实际半轴和非线性端面，不以投影预测代替验界。
+     * @param delta 相对本轮刷新点的累计联合增量（米）。
+     * @return 半轴及受影响端面均合法时为真，正定障碍另由线模型检查。
+     */
+    bool validNode(const JointVector& delta) const {
+        const State state = value + delta.head<stateSize>();
+        const Eigen::Vector2d inclination = tilt + delta.segment<tiltSize>(stateSize);
+        const Mat32 axes = frame * radiusMatrix(state) + normal * inclination.transpose();
+        const bool internal = patch.node > 0 && patch.node + 1 < model.basis.count;
+        return validSemiAxes(axes, options) && (internal || capSlack(axes, state.head<3>()) >= 0);
     }
 
     /**
      * @brief 将世界几何梯度回传到局部标架。
-     * @param g 九维世界几何梯度。
-     * @return 六维状态梯度，含对称半径非对角项的两份贡献。
+     * @param gradient 九维世界几何梯度。
+     * @return 八维节点梯度，含非对角项的两份贡献和两个法向投影。
      */
-    State pull(const V9& g) const {
-        State r;
-        r.head<3>() = g.head<3>();
-        r.tail<3>() << frame.col(0).dot(g.segment<3>(worldAxisU)),
-            frame.col(1).dot(g.segment<3>(worldAxisU)) + frame.col(0).dot(g.tail<3>()),
-            frame.col(1).dot(g.tail<3>());
-        return r;
+    JointNode pull(const V9& gradient) const {
+        JointNode result;
+        const auto first = gradient.segment<3>(worldAxisU);
+        const auto second = gradient.tail<3>();
+        result.head<3>() = gradient.head<3>();
+        result[radiusXX] = frame.col(0).dot(first);
+        result[radiusXY] = frame.col(1).dot(first) + frame.col(0).dot(second);
+        result[radiusYY] = frame.col(1).dot(second);
+        result.tail<tiltSize>() << normal.dot(first), normal.dot(second);
+        return result;
     }
 
     /**
@@ -228,9 +268,10 @@ struct JointPatch {
      * @param[out] gradient 目标对当前变量的梯度，空指针表示不计算。
      * @return 局部有向扫掠体积（立方米），不含端部折扣。
      */
-    double volume(const V15& d, V15* gradient = nullptr) const {
+    double volume(const JointVector& d, JointVector* gradient = nullptr) const {
         double result = 0;
-        const V9 node = nodeDirection(d.head<stateSize>()), jet = d.tail<worldSize>();
+        const V9 node = nodeDirection(d);
+        const V9 jet = d.tail<worldSize>();
         V9 gn = V9::Zero(), gj = V9::Zero();
         for (int q = 0; q < sample_count; ++q) {
             const auto& s = samples[q];
@@ -251,7 +292,7 @@ struct JointPatch {
             }
         }
         if (gradient) {
-            gradient->head<stateSize>() = pull(gn);
+            gradient->head<jointNodeSize>() = pull(gn);
             gradient->tail<worldSize>() = gj;
         }
         return result;
@@ -271,13 +312,13 @@ struct JointPatch {
      * @return 相对目标值；体积非正或约束越界返回正无穷。
      */
     template <bool WithSupportValue = true>
-    double objective(const V15& d, double global_volume, double mu, V15* gradient = nullptr,
-                     M15* hessian = nullptr, double* pressure = nullptr, double cap_loss = 0,
-                     const V15* cap_gradient = nullptr) const {
+    double objective(const JointVector& d, double global_volume, double mu, JointVector* gradient = nullptr,
+                     JointMatrix* hessian = nullptr, double* pressure = nullptr, double cap_loss = 0,
+                     const JointVector* cap_gradient = nullptr) const {
         if (pressure) {
             *pressure = 0;
         }
-        V15 vg;
+        JointVector vg;
         const bool differentiate = gradient || hessian;
         const double total =
             global_volume + volume(d, differentiate ? &vg : nullptr) - old_volume - cap_loss;
@@ -328,7 +369,7 @@ struct JointPatch {
 
         // 在世界通道装配每组障碍，再回传到联合变量。
 
-        const V9 node_delta = nodeDirection(d.head<stateSize>());
+        const V9 node_delta = nodeDirection(d);
         for (const auto& group : groups) {
             const V9 y =
                 group.reference + group.node_basis * node_delta + group.jet_basis * d.tail<worldSize>();
@@ -339,7 +380,7 @@ struct JointPatch {
                 return INFINITY;
             }
             if (gradient) {
-                gradient->head<stateSize>() += group.node_basis * pull(g);
+                gradient->head<jointNodeSize>() += group.node_basis * pull(g);
                 gradient->tail<worldSize>() += group.jet_basis * g;
             }
             // 两组增量分别乘节点基和导数基；为零的基不产生对应的对角块和交叉块。
@@ -349,22 +390,27 @@ struct JointPatch {
                     hessian->bottomRightCorner<9, 9>() += group.jet_basis * group.jet_basis * h;
                     continue;
                 }
-                Map hj;
+                JointMap hj;
                 hj.leftCols<3>() = h.leftCols<3>();
                 hj.col(radiusXX) = h.block<9, 3>(0, worldAxisU) * frame.col(0);
                 hj.col(radiusXY) =
                     h.block<9, 3>(0, worldAxisU) * frame.col(1) + h.rightCols<3>() * frame.col(0);
                 hj.col(radiusYY) = h.rightCols<3>() * frame.col(1);
-                Block nn;
-                for (int col = 0; col < stateSize; ++col) {
+                hj.col(stateSize) = h.block<worldSize, spatialSize>(0, worldAxisU) * normal;
+                hj.col(stateSize + 1) = h.rightCols<spatialSize>() * normal;
+                Eigen::Matrix<double, jointNodeSize, jointNodeSize> nn;
+                for (int col = 0; col < jointNodeSize; ++col) {
                     nn.col(col) = pull(hj.col(col));
                 }
-                hessian->topLeftCorner<6, 6>() += group.node_basis * group.node_basis * nn;
+                hessian->topLeftCorner<jointNodeSize, jointNodeSize>() +=
+                    group.node_basis * group.node_basis * nn;
                 if (group.jet_basis == 0) {
                     continue;
                 }
-                hessian->topRightCorner<6, 9>() += group.node_basis * group.jet_basis * hj.transpose();
-                hessian->bottomLeftCorner<9, 6>() += group.node_basis * group.jet_basis * hj;
+                hessian->topRightCorner<jointNodeSize, worldSize>() +=
+                    group.node_basis * group.jet_basis * hj.transpose();
+                hessian->bottomLeftCorner<worldSize, jointNodeSize>() +=
+                    group.node_basis * group.jet_basis * hj;
                 hessian->bottomRightCorner<9, 9>() += group.jet_basis * group.jet_basis * h;
             }
         }
@@ -377,9 +423,9 @@ struct JointPatch {
      * @param d 已缩放的局部变量增量（米）。
      * @return 四个控制圆盘（米），不修改原模型。
      */
-    cubic::Curve<3, V9> curve(int span, const V15& d) const {
+    cubic::Curve<3, V9> curve(int span, const JointVector& d) const {
         auto p = patch.curves[span - patch.begin];
-        const V9 node = nodeDirection(d.head<stateSize>());
+        const V9 node = nodeDirection(d);
         for (int j = 0; j < 4; ++j) {
             if ((span == patch.node && j < 2) || (span != patch.node && j >= 2)) {
                 p[j] += node;
@@ -427,7 +473,7 @@ struct JointPatch {
      * @param storage 移入上一轮的工作区，原有步长和系数均作废。
      * @return 带可行步长上限的模型；起点必须严格可行。
      */
-    Line prepareLine(const V15& d, const V15& step, double global_volume, double mu,
+    Line prepareLine(const JointVector& d, const JointVector& step, double global_volume, double mu,
                      LineModel storage = {}) const {
         Line line{std::move(storage)};
         line.barrier.reset(support_count, 1);
@@ -437,7 +483,8 @@ struct JointPatch {
         line.barrier.quadratic = .5 * step.dot(energy_hessian * step);
         line.barrier.appendNode(value + d.head<stateSize>(), step.head<stateSize>(), options,
                                 OptimizerSettings::area_weight * model.basis.weight(patch.node), mu);
-        const V9 node = nodeDirection(d.head<stateSize>()), dn = nodeDirection(step.head<stateSize>());
+        const V9 node = nodeDirection(d);
+        const V9 dn = nodeDirection(step);
         for (const auto& g : groups) {
             const V9 y = g.reference + g.node_basis * node + g.jet_basis * d.tail<worldSize>();
             const V9 dy = g.node_basis * dn + g.jet_basis * step.tail<worldSize>();
@@ -454,8 +501,8 @@ struct JointPatch {
             const Mat32 m = shape(s.value + s.node_basis * node + s.jet_basis * d.tail<worldSize>()),
                         dm = shape(s.node_basis * dn + s.jet_basis * step.tail<worldSize>());
             const Vec3 tangent = s.tangent + s.node_first * node.head<3>() +
-                                 s.jet_first * d.segment<3>(stateSize),
-                       dt = s.node_first * dn.head<3>() + s.jet_first * step.segment<3>(stateSize);
+                                 s.jet_first * d.segment<3>(jointNodeSize),
+                       dt = s.node_first * dn.head<3>() + s.jet_first * step.segment<3>(jointNodeSize);
             const Vec3 normal = m.col(0).cross(m.col(1)),
                        first = dm.col(0).cross(m.col(1)) + m.col(0).cross(dm.col(1)),
                        second = dm.col(0).cross(dm.col(1));
@@ -471,42 +518,47 @@ struct JointPatch {
 
 /**
  * @brief 均衡并分解联合牛顿矩阵，必要时投影单个端面。
- * @param model 节点与共享导数一致的世界几何模型。
- * @param node 有效的零基全局节点编号。
- * @param gradient 联合目标的十五维梯度。
+ * @param patch 已刷新且模型保留最近接受状态的联合块。
+ * @param gradient 联合目标的十七维梯度。
  * @param hessian 联合变量的对称近似曲率。
- * @param[out] step 成功时得到的十五维联合搜索方向。
+ * @param[out] step 成功时得到的十七维联合搜索方向。
  * @return 分解和投影均成功时为真；失败时不得使用输出。
  */
-inline bool jointDirection(const Model& model, int node, const V15& gradient, const M15& hessian,
-                           V15& step) {
-    const V15 scale = hessian.diagonal().cwiseMax(1e-20).cwiseSqrt().cwiseInverse();
-    M15 balanced = scale.asDiagonal() * hessian * scale.asDiagonal();
-    balanced.diagonal().array() += 1e-8;
-    Eigen::LLT<M15> factor(balanced);
+inline bool jointDirection(const JointPatch& patch, const JointVector& gradient, const JointMatrix& hessian,
+                           JointVector& step) {
+    constexpr double diagonalFloor = 1e-20;
+    constexpr double regularization = 1e-8;
+    const JointVector scale = hessian.diagonal().cwiseMax(diagonalFloor).cwiseSqrt().cwiseInverse();
+    JointMatrix balanced = scale.asDiagonal() * hessian * scale.asDiagonal();
+    balanced.diagonal().array() += regularization;
+    Eigen::LLT<JointMatrix> factor(balanced);
     if (factor.info() != Eigen::Success) {
         return false;
     }
-    auto solve = [&](const V15& rhs) -> V15 {
+    auto solve = [&](const JointVector& rhs) -> JointVector {
         return scale.cwiseProduct(factor.solve(scale.cwiseProduct(rhs)));
     };
     step = solve(-gradient);
 
-    // 仅边界节点需要额外的单端面投影。
+    // 端面随截面转动。用同一分解在牛顿度量下投影到线性化半空间。
 
+    const auto& model = patch.model;
+    const int node = patch.patch.node;
     if (node == 0 || node + 1 == model.basis.count) {
-        const Vec3 normal = inwardCapNormal(model, node != 0);
-        const auto slack = [&](int, const Eigen::VectorXd& movement) {
-            return normal.dot(model.x.segment<3>(stateOffset(node)) + movement.head<3>());
-        };
-        const auto inverse = [&](const Eigen::VectorXd& rhs, Eigen::VectorXd& answer) {
-            answer = solve(rhs);
-        };
-        Eigen::VectorXd projected = step;
-        if (!projectCapStep(1, {0, 0}, {normal, Vec3::Zero()}, projected, slack, inverse)) {
-            return false;
+        JointNode derivative;
+        const double slack = patch.capSlack(model.sectionAxes(model.x, node),
+                                            model.x.segment<3>(stateOffset(node)), &derivative);
+        JointVector slope = JointVector::Zero();
+        slope.head<jointNodeSize>() = derivative;
+        const double predicted = slack + slope.dot(step);
+        if (predicted < 0) {
+            const JointVector correction = solve(slope);
+            const double denominator = slope.dot(correction);
+            if (!(denominator > 0)) {
+                return false;
+            }
+            step -= predicted / denominator * correction;
         }
-        step = projected;
     }
 
     return true;
@@ -529,7 +581,7 @@ struct JointSweep {
      * @param next 候选的节点值及缩放导数增量（米）。
      * @return 所有片段均满足当前正则性要求时为真。
      */
-    bool regular(const JointPatch& patch, const V15& next) const {
+    bool regular(const JointPatch& patch, const JointVector& next) const {
         for (int span = patch.patch.begin; span < patch.patch.end; ++span) {
             cubic::Certificate certificate;
             const double width = model.basis.breaks[span + 1] - model.basis.breaks[span];
@@ -558,27 +610,34 @@ struct JointSweep {
      * @param step 与当前变量同尺度的搜索方向。
      * @param decrease 当前梯度与方向的内积，须小于零。
      * @param cap_loss 本次计算须扣除的端部体积项（立方米）。
+     * @param[in,out] fraction 本次节点访问内的初始步长占比，取值在零与一之间。
      * @return 已提交可行增量时为真；失败恢复原状态。
      */
-    bool searchNode(const JointPatch& patch, const V9& old, V15& movement, const V15& step, double decrease,
-                    double cap_loss) {
+    bool searchNode(const JointPatch& patch, const V9& old, JointVector& movement, const JointVector& step,
+                    double decrease, double cap_loss, double& fraction) {
         const int node = patch.patch.node;
         const bool touches_anchor =
             (anchors[0].span >= patch.patch.begin && anchors[0].span < patch.patch.end) ||
             (anchors[1].span >= patch.patch.begin && anchors[1].span < patch.patch.end);
         const bool affects_cap = affectsCap(patch.patch);
-        auto assign = [&](const V15& state) {
+        auto assign = [&](const JointVector& state) {
             model.jets[node] = old + patch.patch.scale * state.tail<worldSize>();
             model.x.segment<stateSize>(stateOffset(node)) = patch.value + state.head<stateSize>();
+            model.tilts[node] = patch.tilt + state.segment<tiltSize>(stateSize);
         };
         // 端部试探必须重定位锚点，回退时同步恢复模型。
 
         line = patch.prepareLine(movement, step, volume, mu, std::move(line.barrier));
         line.total -= cap_loss;
-        const double initial_step = line.barrier.step;
-        for (double alpha = initial_step; alpha >= 1e-10; alpha *= .5) {
-            const V15 next = movement + alpha * step;
+        constexpr double minimumStep = 1e-10;
+        constexpr double contraction = .5;
+        const double initial_step = line.barrier.step * fraction;
+        for (double alpha = initial_step; alpha >= minimumStep; alpha *= contraction) {
+            const JointVector next = movement + alpha * step;
             metrics.joint_backtracks += alpha < initial_step;
+            if (!patch.validNode(next)) {
+                continue;
+            }
             auto trial = anchors;
             double next_cap = cap;
             if (touches_anchor || affects_cap) {
@@ -593,8 +652,7 @@ struct JointSweep {
             }
             const double cap_change = discount * (next_cap - cap);
             const double target = 1e-4 * alpha * decrease;
-            const bool valid = line.sufficient(alpha, cap_change, target) && regular(patch, next);
-            if (!valid) {
+            if (!line.sufficient(alpha, cap_change, target) || !regular(patch, next)) {
                 if (touches_anchor || affects_cap) {
                     assign(movement);
                 }
@@ -606,6 +664,9 @@ struct JointSweep {
             anchors = trial;
             cap = next_cap;
             movement = next;
+            // 下一次从前一成功深度少一次二分处试探，仍以新锥界截断。
+
+            fraction = std::min(1., alpha / (contraction * line.barrier.step));
             return true;
         }
         return false;
@@ -622,22 +683,23 @@ struct JointSweep {
         patch.refresh(geometry);
         metrics.joint_refresh_ms += phase.elapsed();
         const V9 old = model.jets[node];
-        V15 movement = V15::Zero();
+        JointVector movement = JointVector::Zero();
+        double fraction = 1;
         bool changed = false;
         const double initial_cap = cap;
         for (int iteration = 0; iteration < settings.joint_jet_steps; ++iteration) {
-            V15 gradient;
-            M15 hessian;
+            JointVector gradient;
+            JointMatrix hessian;
             phase.restart();
             double pressure = 0;
-            V15 cap_gradient = V15::Zero();
+            JointVector cap_gradient = JointVector::Zero();
             if (affectsCap(patch.patch)) {
                 cap = pullCapVolume(
                     model, model.x, anchors, discount, [&](int affected, const CapGradient& derivative) {
                         if (affected != node) {
                             return;
                         }
-                        cap_gradient.head<stateSize>() += patch.pull(derivative.value);
+                        cap_gradient.head<jointNodeSize>() += patch.pull(derivative.value);
                         cap_gradient.tail<worldSize>() += patch.patch.scale * derivative.jet;
                     });
             }
@@ -654,8 +716,8 @@ struct JointSweep {
             metrics.joint_assembly_ms += phase.elapsed();
             phase.restart();
 
-            V15 step;
-            if (!jointDirection(model, node, gradient, hessian, step)) {
+            JointVector step;
+            if (!jointDirection(patch, gradient, hessian, step)) {
                 break;
             }
             const double decrease = gradient.dot(step);
@@ -664,7 +726,7 @@ struct JointSweep {
             }
             metrics.joint_solve_ms += phase.elapsed();
             phase.restart();
-            const bool accepted = searchNode(patch, old, movement, step, decrease, cap_loss);
+            const bool accepted = searchNode(patch, old, movement, step, decrease, cap_loss, fraction);
             changed |= accepted;
             metrics.joint_line_ms += phase.elapsed();
             metrics.joint_steps += accepted;
@@ -716,6 +778,9 @@ inline bool optimizeJointJets(Model& m, double length, const GeometryOptions& op
     }
     if (!std::isfinite(anchorObjective(m, m.x, anchors, 1.))) {
         return false;
+    }
+    if (m.tilts.empty()) {
+        m.tilts.assign(m.basis.count, Eigen::Vector2d::Zero());
     }
     const double discount = 1 - settings.cap_volume_weight;
     double cap = discount > 0 ? capVolume(m, m.x, anchors) : 0;

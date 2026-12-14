@@ -53,7 +53,9 @@ if (result && sc::certify(result.corridor, result.support_planes).safe()) {
 
 `Corridor::section` 和 `evaluate` 可直接查询。重复查询可用 `Query` 的预计算系数或 `first`、`evaluateFirst`。`evaluate` 的梯度和 Hessian 按 `[u, x, y, z]` 排列。判断点是否属于指定截面，须同时检查径向值 `value ≤ 0` 和平面残差 `plane_residual` 接近零。`InverseQuery(point, hint)` 按进度提示选取局部根，要检查 `valid` 和端面残差；它不求全局最近点。每个线程应单独持有查询缓存。
 
-生成器按弧长直接采样 Hermite 节点，用平滑切向平行移动截面标架，根据实体净空设置初始半径并求自然三次共享导数。完整支撑、正则性和严格内点检查通过后才开始膨胀。中间半径回退时，全局、联合与端部的弯曲权重同比放大。
+生成器按弧长采样 Hermite 节点，用平滑切向平行移动截面标架，根据实体净空设置初始半径并求自然三次共享导数。反平行折返处先在有限弧长窗内构造非零速绕行初猜，不改原种子、查询域或推进尺度。完整支撑、正则性和严格内点检查通过后才开始膨胀。中间半径回退时，全局、联合与端部的弯曲权重同比放大。
+
+全局膨胀保留六维节点；局部联合步另释放两个截面法向分量和九维共享导数。节点截面为 `M = F S + n τᵀ`，对称矩阵 `S` 保持正定，实际半轴界按 `MᵀM` 复核。自由端面的法向随实际截面转动。压力与面积余量共同选择换面段，更新仍需满足相邻段完整支撑、锚点及连续证书。半轴界针对节点，不是对段内所有截面的独立区间证明。
 
 `certify(corridor, planes)` 对导出几何和给定支撑平面复核连续支撑与全截面逐点 Jacobian 相对裕量。与生成器一致的复核方式是 `certify(corridor, planes, seed_length)`：种子折线弧长为正时，额外要求中心沿截面单位法向的推进速度（每单位归一化参数）大于该弧长的 2%。两种调用均不重建原始障碍覆盖，也不证明全局无自交。
 
@@ -64,8 +66,8 @@ if (result && sc::certify(result.corridor, result.support_planes).safe()) {
 ```sh
 cmake -S SweepCorridor -B build/sweep -DCMAKE_BUILD_TYPE=Release -DSWEEP_BUILD_BENCHMARKS=ON
 cmake --build build/sweep -j1 --target h3_benchmark h3_measure
-prlimit --as=4294967296 python3 SweepCorridor/benchmarks/run_regression.py \
-    --benchmark build/sweep/h3_benchmark --allow-sha-change --repeat 14
+prlimit --as=4294967296 taskset -c 2 python3 SweepCorridor/benchmarks/run_regression.py \
+    --benchmark build/sweep/h3_benchmark --baseline docs/validation/h3_opt2/paired.csv --repeat 7
 ```
 
 脚本只读 `docs/validation/h3_volume/inputs.json` 和同名 `.tar.gz`，核验输入摘要后解包到 `.scratch/h3_regression/inputs/`。逐例结果写入 `results.jsonl` 和 `case_NN/`。默认严格比对 `docs/validation/h3_core/paired.csv` 的状态和几何 SHA256。原生初始化会改变控制圆盘，使用 `--allow-sha-change` 允许新几何和原失败例转为成功，但不允许丢失原有 70 条成功路径。成功例仍须核对导出文件摘要、独立原始体素八角点审计、支撑与推进证书、逐点 Jacobian 相对下界 ≥ 0.15 和归一化 C¹ 误差 < 1e-12。
@@ -79,7 +81,7 @@ h3_benchmark seed.xyz map.xyz output xmin ymin zmin xmax ymax zmax [--mode voxel
 h3_measure baseline.csv candidate.csv seed.xyz samples
 ```
 
-`voxels` 为默认实体体素模式；`points` 使用采样点；`spheres` 使用同一体素边长对应的外接球。单例标准输出为一行 JSON，含状态和生成耗时。成功时还给出 C¹ 误差、Jacobian 相对下界、核心与总扫掠体积、独立审计结果和完整几何摘要。`corridor.csv` 为完整走廊，`core.csv` 为两锚点间的几何。扫掠积分可能重复计算重叠区域；`h3_measure` 用配对采样估计几何并集体积差，并单列未决数。
+`voxels` 为默认实体体素模式；`points` 使用采样点；`spheres` 使用同一体素边长对应的外接球。单例标准输出为一行 JSON，含状态和生成耗时。成功时还给出锚点参数 `anchor_begin`、`anchor_end`、C¹ 误差、Jacobian 相对下界、核心与总扫掠体积、独立审计结果和完整几何摘要。`corridor.csv` 为完整走廊，`core.csv` 为两锚点间的几何。扫掠积分可能重复计算重叠区域；`h3_measure` 用配对采样估计几何并集体积差，并单列未决数。
 
 ## ROS 2 演示
 

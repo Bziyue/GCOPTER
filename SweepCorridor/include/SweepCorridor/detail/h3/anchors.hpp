@@ -129,14 +129,19 @@ inline double anchorObjective(const Model& model, const Eigen::VectorXd& x, std:
 }
 
 /**
- * @brief 由固定右手标架计算端面位移约束的法向。
+ * @brief 由实际截面计算端面位移约束的法向；仅无倾斜时可约去正定因子。
  * @param model 节点与共享导数一致的世界几何模型。
  * @param end 零表示起点，一表示终点。
  * @return 世界坐标下指向允许位移侧的单位向量。
  */
 inline Vec3 inwardCapNormal(const Model& model, int end) {
-    const auto& f = model.frames[end ? model.basis.count - 1 : 0];
-    return (end ? 1. : -1.) * f.col(0).cross(f.col(1)).normalized();
+    const int node = end ? model.basis.count - 1 : 0;
+    const double sign = end ? 1. : -1.;
+    if (model.tilts.empty()) {
+        return sign * model.referenceNormal(node);
+    }
+    const Mat32 axes = model.sectionAxes(model.x, node);
+    return sign * axes.col(0).cross(axes.col(1)).normalized();
 }
 
 /**

@@ -216,47 +216,47 @@ inline std::vector<unsigned char> pressureSpans(const Model& model, const Optimi
 }
 
 /**
- * @brief 合并已重建段的邻接节点与面积收益候选。
+ * @brief 按旧覆盖的面积余量补选待换面片段，跳过两端均已选中的段。
  * @param model 节点与共享导数一致的世界几何模型。
  * @param geometry 与节点布局对应的世界分段几何（米）。
  * @param cover 按段排序且覆盖相应几何的世界支撑平面。
- * @param rebuilt 已成功刷新分离平面的逐段掩码。
+ * @param[in,out] spans 输入为压力候选，输出为两类候选的并集。
  * @param settings 已校验的优化配置。
  * @param[in,out] metrics 本次生成的计数和毫秒计时。
- * @return 节点掩码，非零表示允许参与联合优化。
+ * @return 无返回值；不修改几何或既有分离平面。
  */
-inline std::vector<unsigned char> refinementNodes(const Model& model, const Geometry& geometry,
-                                                  const std::vector<SupportPlane>& cover,
-                                                  const std::vector<unsigned char>& rebuilt,
-                                                  const OptimizerSettings& settings, JetMetrics& metrics) {
+inline void selectAreaSpans(const Model& model, const Geometry& geometry,
+                            const std::vector<SupportPlane>& cover, std::vector<unsigned char>& spans,
+                            const OptimizerSettings& settings, JetMetrics& metrics) {
+    if (!settings.use_section_gain || !settings.refresh_shape || settings.refresh_fraction <= 0) {
+        return;
+    }
     const int n = model.basis.count;
     std::vector<unsigned char> nodes(n, 0);
-    for (int i = 0; i < n - 1; ++i) {
-        if (rebuilt[i]) {
-            nodes[i] = nodes[i + 1] = 1;
+    for (int span = 0; span < n - 1; ++span) {
+        if (spans[span]) {
+            nodes[span] = 1;
+            nodes[span + 1] = 1;
         }
     }
-    if (settings.use_section_gain && settings.refresh_shape && settings.refresh_fraction > 0) {
-        const auto gain = sectionGains(geometry, cover, model.anchor_parameters);
-        std::vector<int> order;
-        for (int i = 0; i < n - 1; ++i) {
-            if (gain[i] > 0 && !(nodes[i] && nodes[i + 1])) {
-                order.push_back(i);
-            }
+    const auto gain = sectionGains(geometry, cover, model.anchor_parameters);
+    std::vector<int> order;
+    for (int span = 0; span < n - 1; ++span) {
+        if (gain[span] > 0 && !(nodes[span] && nodes[span + 1])) {
+            order.push_back(span);
         }
-        const int count = std::min(int(order.size()), int(std::ceil((n - 1) * settings.refresh_fraction)));
-
-        // 只排序预算允许的前缀，收益相同时按段号确定顺序。
-
-        std::partial_sort(order.begin(), order.begin() + count, order.end(), [&](int i, int j) {
-            return gain[i] == gain[j] ? i < j : gain[i] > gain[j];
-        });
-        for (int j = 0; j < count; ++j) {
-            nodes[order[j]] = nodes[order[j] + 1] = 1;
-        }
-        metrics.area_selected_spans += count;
     }
-    return nodes;
+    const int count = std::min(int(order.size()), int(std::ceil((n - 1) * settings.refresh_fraction)));
+
+    // 只排序预算允许的前缀，收益相同时按段号确定顺序。
+
+    std::partial_sort(order.begin(), order.begin() + count, order.end(), [&](int left, int right) {
+        return gain[left] == gain[right] ? left < right : gain[left] > gain[right];
+    });
+    for (int rank = 0; rank < count; ++rank) {
+        spans[order[rank]] = 1;
+    }
+    metrics.area_selected_spans += count;
 }
 
 /**
@@ -286,23 +286,30 @@ inline void refineLocal(Model& model, std::vector<internal::detail::SupportPlane
         return;
     }
     for (int round = 0; round < settings.refresh_rounds; ++round) {
-        const auto spans = pressureSpans(model, settings, feedback);
+        auto spans = pressureSpans(model, settings, feedback);
+        const auto geometry = model.geometry();
+        selectAreaSpans(model, geometry, cover, spans, settings, metrics);
 
-        // 区分需要重建支撑的片段和仅需优化形状的片段。
+        // 两类候选共用一次整段换面；只有成功刷新后才释放相邻节点。
 
-        const bool has_pressure = std::any_of(spans.begin(), spans.end(), [](unsigned char v) {
-            return v != 0;
+        const bool has_candidates = std::any_of(spans.begin(), spans.end(), [](unsigned char selected) {
+            return selected != 0;
         });
-        if (!has_pressure && !settings.use_section_gain && !settings.end_steps) {
+        if (!has_candidates && !settings.end_steps) {
             break;
         }
-        const auto geometry = model.geometry();
         const double old_volume = feedback.volume, old_end_gain = metrics.end_volume_gain;
-        const auto rebuilt = has_pressure
+        const auto rebuilt = has_candidates
                                  ? refreshCover(geometry, cover, spans, map, bounds, options, cache,
                                                 timings, layout, metrics, deadline, settings)
                                  : spans;
-        const auto nodes = refinementNodes(model, geometry, cover, rebuilt, settings, metrics);
+        std::vector<unsigned char> nodes(n, 0);
+        for (int span = 0; span < n - 1; ++span) {
+            if (rebuilt[span]) {
+                nodes[span] = 1;
+                nodes[span + 1] = 1;
+            }
+        }
         std::vector<unsigned char> support_spans(n - 1, 0);
         for (int i = 0; i < n - 1; ++i) {
             if (nodes[i] || nodes[i + 1]) {

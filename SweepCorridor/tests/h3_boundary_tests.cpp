@@ -1,4 +1,4 @@
-#include <SweepCorridor.hpp>
+#include <SweepCorridor/InverseQuery.hpp>
 #include <cassert>
 #include <limits>
 
@@ -115,14 +115,127 @@ void offsetCurvature() {
     assert(gradient.allFinite() && hessian.diagonal[1].allFinite());
     const auto geometry = model.geometry();
     const h3::JointPatch joint(model, geometry, 1, 2, options, settings.jointBending(), {});
-    h3::V15 joint_gradient;
-    h3::M15 joint_hessian;
-    assert(std::isfinite(joint.objective(h3::V15::Zero(), h3::sweptVolume(model, model.x), mu,
+    h3::JointVector joint_gradient;
+    h3::JointMatrix joint_hessian;
+    assert(std::isfinite(joint.objective(h3::JointVector::Zero(), h3::sweptVolume(model, model.x), mu,
                                          &joint_gradient, &joint_hessian)));
     assert(joint_gradient.allFinite() && joint_hessian.allFinite());
     const h3::CenterBlock block(model, 0, model.basis.count, options, 2, settings.endBending(), *problem.geometry);
     assert(std::isfinite(block.objective(Eigen::VectorXd::Zero(block.size), mu, &gradient, &hessian)));
     assert(gradient.allFinite() && hessian.diagonal[1].allFinite());
+}
+
+/** @brief 倾斜可使长轴越界，即使两列长度及面内正定矩阵仍各自合法。 */
+void tiltedAxes() {
+    sc::Options options;
+    options.min_radius = .2;
+    options.max_radius = .5;
+    auto model = h3::Model::fromSeed(seed, 1, .4, 0);
+    const auto geometry = model.geometry();
+    const h3::JointPatch patch(model, geometry, 1, 2, options, 1., {});
+    h3::JointVector delta = h3::JointVector::Zero();
+    delta.segment<h3::tiltSize>(h3::stateSize) << .2, .2;
+    assert(patch.validNode(delta));
+    delta.segment<h3::tiltSize>(h3::stateSize) << .25, .25;
+    const sc::Mat32 axes = model.sectionAxes(model.x, 1) + h3::shape(patch.nodeDirection(delta));
+    assert(axes.colwise().norm().maxCoeff() < options.max_radius);
+    assert(!patch.validNode(delta));
+    delta.setZero();
+    delta[h3::radiusXX] = -.21;
+    assert(!patch.validNode(delta));
+    assert(!h3::validSemiAxes(sc::Mat32::Zero(), options));
+    assert(!h3::validSemiAxes(sc::Mat32::Constant(std::numeric_limits<double>::quiet_NaN()), options));
+}
+
+/** @brief 对比局部候选与重建几何；长短轴合法的倾斜也可能使盘边倒退。 */
+void tiltedCertificates() {
+    constexpr double length = 2;
+    constexpr double regularTilt = .2;
+    constexpr double foldedTilt = .8;
+    const sc::Options options;
+    const auto requirement = h3::OptimizerSettings{}.regularity(length);
+    const auto model = h3::Model::fromSeed(seed, 1, .4, 0);
+    const auto geometry = model.geometry();
+    const h3::JointPatch patch(model, geometry, 1, length, options, 1., {});
+    for (double inclination : {regularTilt, foldedTilt}) {
+        h3::JointVector delta = h3::JointVector::Zero();
+        delta[h3::stateSize] = inclination;
+        assert(patch.validNode(delta));
+        auto candidate = model;
+        candidate.tilts.assign(model.basis.count, Eigen::Vector2d::Zero());
+        candidate.tilts[1][0] = inclination;
+        const auto rebuilt = candidate.geometry();
+        bool regular = true;
+        for (int span = patch.patch.begin; span < patch.patch.end; ++span) {
+            const auto local = patch.curve(span, delta);
+            for (std::size_t index = 0; index < local.size(); ++index) {
+                assert((local[index] - rebuilt.curve(span)[index]).norm() < 1e-14);
+            }
+            cubic::Certificate certificate;
+            const double width = rebuilt.breaks[span + 1] - rebuilt.breaks[span];
+            regular &= cubic::jacobianCertificate<3>(local, certificate, requirement.onSpan(width));
+        }
+        assert(regular == (inclination == regularTilt));
+        assert(regular == cubic::certify(rebuilt, {}, options.certificate_depth, requirement).safe());
+    }
+}
+
+/** @brief 对两个转动端面逐分量检查三重积微分、度量投影及试探后真实间隙。 */
+void tiltedCaps() {
+    constexpr double differenceStep = 1e-6;
+    const sc::Options options;
+    auto model = h3::Model::fromSeed(seed, 1, .4, 0);
+    model.tilts.assign(model.basis.count, Eigen::Vector2d(.04, -.02));
+    for (int end : {0, 1}) {
+        const int node = end ? model.basis.count - 1 : 0;
+        const sc::Vec3 offset(end ? .05 : -.05, .03, -.02);
+        model.x.segment<3>(h3::stateOffset(node)) = offset;
+        const auto geometry = model.geometry();
+        const h3::JointPatch patch(model, geometry, node, 2, options, 1., {});
+        const sc::Mat32 axes = model.sectionAxes(model.x, node);
+        const sc::Vec3 area = axes.col(0).cross(axes.col(1));
+        h3::JointNode derivative;
+        const double slack = patch.capSlack(axes, offset, &derivative);
+        assert(slack > 0 && std::abs(slack / area.norm() - h3::inwardCapNormal(model, end).dot(offset)) < 1e-13);
+        for (int column = 0; column < h3::jointNodeSize; ++column) {
+            const h3::V9 increment = patch.nodeDirection(differenceStep * h3::JointVector::Unit(column));
+            const double plus = patch.capSlack(axes + h3::shape(increment), offset + increment.head<3>());
+            const double minus = patch.capSlack(axes - h3::shape(increment), offset - increment.head<3>());
+            assert(std::abs((plus - minus) / (2 * differenceStep) - derivative[column]) < 1e-10);
+        }
+
+        // 未投影方向越过端面；投影只保证一阶间隙为零。
+
+        h3::JointVector gradient = h3::JointVector::Zero();
+        gradient.head<h3::jointNodeSize>() = derivative;
+        assert(!patch.validNode(-gradient));
+        h3::JointVector step;
+        assert(h3::jointDirection(patch, gradient, h3::JointMatrix::Identity(), step));
+        assert(std::abs(slack + gradient.dot(step)) < 1e-13);
+    }
+}
+
+/** @brief 非轴向原路折返可由不同参数命中同一锚点，并通过带推进要求的导出认证。 */
+void reversedSeed() {
+    const sc::Vec3 start(1, -2, 3);
+    const sc::Vec3 travel(3, 2, 1);
+    const std::vector<sc::Vec3> reversed{start, start + travel, start};
+    const sc::Options options;
+    const auto result = sc::Generator(options).generate(reversed, empty_map, bounds);
+    assert(result);
+    const auto certificate = sc::certify(result.corridor, result.support_planes, 2 * travel.norm());
+    assert(certificate.safe() && certificate.cone_relative_margin >= h3::OptimizerSettings::default_jacobian_margin);
+    sc::InverseQuery inverse(result.corridor);
+    const auto first = inverse(start, 0);
+    inverse.reset();
+    const auto last = inverse(start, 1);
+    assert(first.valid && last.valid && first.u < last.u);
+    assert(std::abs(first.plane) < 1e-8 && std::abs(last.plane) < 1e-8);
+    assert(result.corridor.evaluate(first.u, start).value < 1);
+    assert(result.corridor.evaluate(last.u, start).value < 1);
+    for (double knot : result.corridor.knots()) {
+        assert(h3::validSemiAxes(result.corridor.section(knot).shape, options));
+    }
 }
 
 /** @brief 首锚点可解而尾锚点在盘外或反解逆序时，不提交缓存也不读取缺失反馈。 */
@@ -143,6 +256,7 @@ void failedAnchors() {
     assert(!h3::optimizeJointJets(model, 2, options, settings, result.jets, deadline, constraints,
                                   nullptr, &feedback));
     assert(feedback.nodes.empty());
+    assert(model.tilts.empty());
     grid.refine(constraints);
     h3::optimizeEnds(model, options, 2, settings, constraints, result.jets, deadline);
     assert(model.anchor_parameters == original);
@@ -173,5 +287,9 @@ int main() {
     certificateInputs();
     hermiteLimits();
     offsetCurvature();
+    tiltedAxes();
+    tiltedCertificates();
+    tiltedCaps();
+    reversedSeed();
     failedAnchors();
 }
