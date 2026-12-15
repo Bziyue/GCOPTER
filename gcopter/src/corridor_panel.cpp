@@ -96,7 +96,9 @@ class CorridorPanel final : public rviz_common::Panel {
     addLayer(layout, "FIRI 凸多面体", "FIRI corridor", "#147acc");
     addLayer(layout, "H3 稀疏截面", "Cross sections", "#b31f33");
     addLayer(layout, "H3 中心线", "Centerline", "#8b192a");
-    addLayer(layout, "W 引导线", "Smooth union guide", "#0c6b4b");
+    addLayer(layout, "W 初始样条（3 阶）", "Smooth union spline 3", "#0096c7");
+    addLayer(layout, "W 初始样条（5 阶）", "Smooth union spline 5", "#0c6b4b");
+    addLayer(layout, "W 初始样条（7 阶）", "Smooth union spline 7", "#8a2be2");
     addLayer(layout, "搜索路径", "Seed path", "#d69535");
     addLayer(layout, "障碍物表面", "Environment", "#9eafc0");
     auto* opacity_row = new QHBoxLayout;

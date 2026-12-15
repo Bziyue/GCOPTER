@@ -115,8 +115,8 @@ Visualization Manager:
       History Policy: Keep Last
   - Class: rviz_default_plugins/Path
     Name: Smooth union guide
-    Enabled: true
-    Value: true
+    Enabled: false
+    Value: false
     Color: 12; 107; 75
     Alpha: 1.0
     Line Style: Billboards
@@ -136,7 +136,7 @@ Visualization Manager:
     Color: 0; 150; 199
     Alpha: 1.0
     Line Style: Billboards
-    Line Width: 0.06
+    Line Width: 0.07
     Buffer Length: 1
     Pose Style: None
     Topic:
@@ -147,12 +147,12 @@ Visualization Manager:
       History Policy: Keep Last
   - Class: rviz_default_plugins/Path
     Name: Smooth union spline 5
-    Enabled: false
-    Value: false
+    Enabled: true
+    Value: true
     Color: 12; 107; 75
     Alpha: 1.0
     Line Style: Billboards
-    Line Width: 0.06
+    Line Width: 0.07
     Buffer Length: 1
     Pose Style: None
     Topic:
@@ -168,7 +168,7 @@ Visualization Manager:
     Color: 138; 43; 226
     Alpha: 1.0
     Line Style: Billboards
-    Line Width: 0.06
+    Line Width: 0.07
     Buffer Length: 1
     Pose Style: None
     Topic:
