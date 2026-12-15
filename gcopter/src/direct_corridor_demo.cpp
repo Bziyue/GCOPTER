@@ -24,7 +24,7 @@
 #include "gcopter/sfc_gen.hpp"
 #include "gcopter/voxel_map.hpp"
 #include <SweepCorridor.hpp>
-#include <SweepCorridor/SmoothUnion.hpp>
+#include <SmoothUnion/SmoothUnion.hpp>
 #include "smooth_union_mesh.hpp"
 
 using namespace SweepCorridor;
@@ -75,8 +75,8 @@ bool coversEndpoints(const demo_comparison::FiriCorridor& firi, const std::vecto
 }
 
 /** @brief 对齐本次请求的几何约束和单次预算，保留 W 的独立探索参数。 */
-sc::SmoothUnionOptions smoothOptions(const sc::Options& options) {
-    sc::SmoothUnionOptions smooth;
+SmoothUnion::Options smoothOptions(const sc::Options& options) {
+    SmoothUnion::Options smooth;
     smooth.robot_radius = options.robot_radius;
     smooth.safety_margin = options.safety_margin;
     smooth.certificate_margin = options.certificate_margin;
@@ -94,7 +94,7 @@ auto generateSafely(Generate generate) {
         return generate();
     } catch (const std::exception& error) {
         decltype(generate()) failed;
-        failed.status = sc::Status::NumericalFailure;
+        failed.status = decltype(failed.status)::NumericalFailure;
         failed.message = error.what();
         failed.metrics.total_ms = milliseconds(start);
         return failed;
@@ -102,7 +102,7 @@ auto generateSafely(Generate generate) {
 }
 
 /** @brief 逐段采样 W 自身的三次 Bézier 引导线，相邻段只保留一次公共端点。 */
-std::vector<Vec3> sampleGuide(const sc::SmoothUnionCorridor& corridor) {
+std::vector<Vec3> sampleGuide(const SmoothUnion::Corridor& corridor) {
     std::vector<Vec3> guide;
     for (const auto& curve : corridor.spine()) {
         const double length = (curve[1] - curve[0]).norm() + (curve[2] - curve[1]).norm() +
@@ -404,6 +404,7 @@ class DirectDemo final : public rclcpp::Node {
     endpoints_.clear();
     clearOutput();
     map_.reset();
+    smooth_map_.reset();
     last_map_.reset();
     const auto start = Clock::now();
     try {
@@ -444,6 +445,8 @@ class DirectDemo final : public rclcpp::Node {
       if (centers.empty()) throw std::runtime_error("empty occupied map");
       map_ = std::make_shared<ObstacleIndex>(
           ObstacleIndex::fromOccupiedVoxels(centers, resolution_));
+      smooth_map_ = std::make_shared<SmoothUnion::ObstacleMap>(
+          SmoothUnion::ObstacleMap::fromOccupiedVoxels(centers, resolution_));
       ++map_version_;
       map_ms_ = milliseconds(start);
       writePoints(session_ / ("map_" + std::to_string(map_version_) + ".xyz"),
@@ -453,6 +456,7 @@ class DirectDemo final : public rclcpp::Node {
       status("WAITING_FOR_START");
     } catch (const std::exception& e) {
       map_.reset();
+      smooth_map_.reset();
       Markers clear;
       clear.markers.resize(1);
       clear.markers.front().action = Marker::DELETEALL;
@@ -525,7 +529,7 @@ class DirectDemo final : public rclcpp::Node {
     }
     sc::Options request_options = options_;
     sc::Result result;
-    sc::SmoothUnionResult smooth;
+    SmoothUnion::Result smooth;
     std::string w_status = "NOT_RUN";
     demo_comparison::FiriCorridor firi;
     std::string firi_status = "NOT_RUN";
@@ -546,9 +550,10 @@ class DirectDemo final : public rclcpp::Node {
         }
 
         smooth = generateSafely([&] {
-            return sc::SmoothUnionGenerator(smoothOptions(request_options)).generate(seed, *map_, bounds_);
+            const SmoothUnion::Bounds world{bounds_.lower, bounds_.upper};
+            return SmoothUnion::Generator(smoothOptions(request_options)).generate(seed, *smooth_map_, world);
         });
-        w_status = sc::statusName(smooth.status);
+        w_status = SmoothUnion::statusName(smooth.status);
         if (!smooth) {
             RCLCPP_WARN(get_logger(), "W: %s", smooth.message.c_str());
         }
@@ -834,6 +839,7 @@ class DirectDemo final : public rclcpp::Node {
   fs::path session_;
   int map_version_ = 0, request_ = 0;
   std::shared_ptr<ObstacleIndex> map_;
+  std::shared_ptr<SmoothUnion::ObstacleMap> smooth_map_;
   sensor_msgs::msg::PointCloud2::ConstSharedPtr last_map_;
   std::vector<Vec3> endpoints_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr map_sub_;

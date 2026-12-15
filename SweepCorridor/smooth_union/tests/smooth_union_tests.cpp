@@ -1,4 +1,4 @@
-#include <SweepCorridor/SmoothUnion.hpp>
+#include <SmoothUnion/SmoothUnion.hpp>
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -14,11 +14,11 @@ bool smoothUnionOdr();
 
 namespace {
 
-namespace sc = SweepCorridor;
+namespace sc = SmoothUnion;
 using sc::FieldJet;
-using sc::SmoothUnionCorridor;
-using sc::SmoothUnionGenerator;
-using sc::SmoothUnionOptions;
+using sc::Corridor;
+using sc::Generator;
+using sc::Options;
 using sc::Vec3;
 using Path = std::vector<Vec3>;
 
@@ -80,26 +80,26 @@ FieldJet referenceEnvelope(const std::vector<FieldJet>& jets, long double width,
  * @param point 有限世界点（米）。
  * @return 参考场值（米）和世界梯度。
  */
-FieldJet bruteForce(const SmoothUnionCorridor& corridor, const Vec3& point) {
+FieldJet bruteForce(const Corridor& corridor, const Vec3& point) {
     std::vector<FieldJet> cells;
     for (const auto& cell : corridor.cells()) {
         std::vector<FieldJet> faces;
-        for (std::size_t index = 0; index < cell.faces.size(); ++index) {
+        for (std::size_t index = 0; index < cell.faceCount(); ++index) {
             if (index == 6) {
                 faces = {referenceEnvelope(faces, cell.cap_width, false)};
             }
-            const auto& face = cell.faces[index];
+            const auto& face = cell.face(index);
             faces.push_back({face.normal.dot(point) - face.bound, face.normal});
         }
-        const double width = cell.faces.size() == 6 ? cell.cap_width : cell.face_width;
+        const double width = cell.faceCount() == 6 ? cell.cap_width : cell.face_width;
         cells.push_back(referenceEnvelope(faces, width, false));
     }
     auto reference = referenceEnvelope(cells, corridor.blendWidth(), true);
     reference.value += corridor.inset();
     if (cells.size() > 1) {
-        const auto wide = referenceEnvelope(cells, 4 * corridor.blendWidth(), true);
-        reference.value = (1.33 * reference.value - 0.33 * (wide.value + corridor.inset())) / 1.66;
-        reference.gradient = ((1.33 * reference.gradient - 0.33 * wide.gradient) / 1.66).eval();
+        const auto wide = referenceEnvelope(cells, 4.5 * corridor.blendWidth(), true);
+        reference.value = (1.285 * reference.value - 0.285 * (wide.value + corridor.inset())) / 1.57;
+        reference.gradient = ((1.285 * reference.gradient - 0.285 * wide.gradient) / 1.57).eval();
     }
     return reference;
 }
@@ -110,7 +110,7 @@ FieldJet bruteForce(const SmoothUnionCorridor& corridor, const Vec3& point) {
  * @param point 有限世界点（米），所测点的解析梯度非零。
  * @return 中心差分相对误差；全量值或梯度误差达到 1e-14 则断言失败。
  */
-double checkJet(const SmoothUnionCorridor& corridor, const Vec3& point) {
+double checkJet(const Corridor& corridor, const Vec3& point) {
     const auto actual = corridor.query(point);
     const auto expected = bruteForce(corridor, point);
     constexpr double tolerance = 1e-14;
@@ -138,10 +138,10 @@ double checkJet(const SmoothUnionCorridor& corridor, const Vec3& point) {
  * @param world 有限世界框（米）。
  * @return 非空走廊，任一证书或几何约束不符时断言失败。
  */
-SmoothUnionCorridor checkMap(const sc::ObstacleIndex& map, const sc::Bounds& world) {
+Corridor checkMap(const sc::ObstacleMap& map, const sc::Bounds& world) {
     const Path path{{-2, 0, 0}, {2, 0, 0}, {2, 2, 0}};
-    const auto result = SmoothUnionGenerator().generate(path, map, world);
-    assert(result && sc::auditSmoothUnion(result.corridor, map, world, {}));
+    const auto result = Generator().generate(path, map, world);
+    assert(result && sc::audit(result.corridor, map, world, {}));
     const auto& corridor = result.corridor;
     const auto& metrics = result.metrics;
     assert(metrics.main_cells == path.size() - 1 && metrics.auxiliary_cells > 0);
@@ -178,9 +178,9 @@ SmoothUnionCorridor checkMap(const sc::ObstacleIndex& map, const sc::Bounds& wor
 
     // 改变审计输入而不重新生成，防止复用旧见证或忽略世界界。
 
-    const auto blocked = sc::ObstacleIndex::fromPoints({path.front()});
-    assert(!sc::auditSmoothUnion(corridor, blocked, world, {}));
-    assert(!sc::auditSmoothUnion(corridor, map, box, {}));
+    const auto blocked = sc::ObstacleMap::fromPoints({path.front()});
+    assert(!sc::audit(corridor, blocked, world, {}));
+    assert(!sc::audit(corridor, map, box, {}));
     return corridor;
 }
 
@@ -191,16 +191,16 @@ SmoothUnionCorridor checkMap(const sc::ObstacleIndex& map, const sc::Bounds& wor
  */
 void maps(const sc::Bounds& world) {
     const Path centers{{0, 0.39, 0}, {0.4, -0.65, 0.55}, {2.6, 0.3, 0.4}};
-    const auto small = sc::ObstacleIndex::fromOccupiedVoxels(centers, 0.20);
-    const auto large = sc::ObstacleIndex::fromOccupiedVoxels(centers, 0.25);
+    const auto small = sc::ObstacleMap::fromOccupiedVoxels(centers, 0.20);
+    const auto large = sc::ObstacleMap::fromOccupiedVoxels(centers, 0.25);
     const auto small_corridor = checkMap(small, world);
-    assert(!sc::auditSmoothUnion(small_corridor, large, world, {}));
+    assert(!sc::audit(small_corridor, large, world, {}));
     const auto corridor = checkMap(large, world);
-    checkMap(sc::ObstacleIndex::fromPoints(centers), world);
-    const sc::ObstacleIndex spheres({{{0, 0.7, 0}, 0.05}, {{0, 0.8, 0}, 0.34}, {{1, -1, 0.8}, 0.6}});
+    checkMap(sc::ObstacleMap::fromPoints(centers), world);
+    const sc::ObstacleMap spheres({{{0, 0.7, 0}, 0.05}, {{0, 0.8, 0}, 0.34}, {{1, -1, 0.8}, 0.6}});
     checkMap(spheres, world);
-    const sc::ObstacleIndex changed({{{0, 0.39, 0}, 0.16}});
-    assert(!sc::auditSmoothUnion(corridor, changed, world, {}));
+    const sc::ObstacleMap changed({{{0, 0.39, 0}, 0.16}});
+    assert(!sc::audit(corridor, changed, world, {}));
 
     // 多单元障碍场内外均与不剪枝的长双精度参考比较。
 
@@ -217,17 +217,17 @@ void maps(const sc::Bounds& world) {
 void overhangingCorner() {
     const sc::Bounds world{{-10, -10, -1}, {10, 10, 3}};
     const Path seed{{-2, 0, 0}, {2, 0, 0}, {2, 3, 0}};
-    const auto map = sc::ObstacleIndex::fromOccupiedVoxels({{-1.5, -2.5, 0.5}}, 0.25);
+    const auto map = sc::ObstacleMap::fromOccupiedVoxels({{-1.5, -2.5, 0.5}}, 0.25);
     const Vec3 target(-2, -3, 0);
     assert(map.segmentFree(seed.front(), target, 0.252));
-    SmoothUnionOptions options;
+    Options options;
     options.explore_rays = 0;
-    const auto primary = SmoothUnionGenerator(options).generate(seed, map, world);
+    const auto primary = Generator(options).generate(seed, map, world);
     assert(primary && primary.corridor.cellCount() == 2 && !primary.corridor.contains(target));
     options.explore_rays = 4;
-    const auto result = SmoothUnionGenerator(options).generate(seed, map, world);
+    const auto result = Generator(options).generate(seed, map, world);
     const auto& corridor = result.corridor;
-    assert(result && sc::auditSmoothUnion(corridor, map, world, options));
+    assert(result && sc::audit(corridor, map, world, options));
     assert(corridor.primaryCellCount() == 2 && corridor.contains(target));
     assert(!corridor.contains({-1.5, -2.5, 0.5}));
     const int witness = corridor.witnessCell(target);
@@ -253,10 +253,10 @@ void overhangingCorner() {
     // 总容量紧张时优先保留常规视点，不得把可选探索当成必需容量。
 
     options.max_cells = 5;
-    const auto limited = SmoothUnionGenerator(options).generate(seed, map, world);
+    const auto limited = Generator(options).generate(seed, map, world);
     assert(limited && limited.corridor.cellCount() <= options.max_cells);
     assert(!limited.corridor.contains(target));
-    assert(sc::auditSmoothUnion(limited.corridor, map, world, options));
+    assert(sc::audit(limited.corridor, map, world, options));
 }
 
 /**
@@ -265,11 +265,11 @@ void overhangingCorner() {
  * @return 最大中心差分相对误差；驻点无法以固定见证恢复时断言失败。
  */
 double derivativesAndRepair(const sc::Bounds& world) {
-    SmoothUnionOptions options;
+    Options options;
     options.local_range = 1;
     options.explore_rays = 0;
-    const SmoothUnionGenerator generator(options);
-    const sc::ObstacleIndex empty({});
+    const Generator generator(options);
+    const sc::ObstacleMap empty({});
     const auto straight = generator.generate({{-1, 0, 0}, {1, 0, 0}}, empty, world);
     assert(straight && straight.corridor.cellCount() == 1);
     const auto& box = straight.corridor;
@@ -290,12 +290,12 @@ double derivativesAndRepair(const sc::Bounds& world) {
     assert(result && result.corridor.cellCount() == 3);
     const auto& corridor = result.corridor;
     const double transition = corridor.blendWidth() / 2;
-    for (double offset : {-4 * transition, -transition, transition / 2, transition, transition * 2, 4 * transition}) {
+    for (double offset : {-4.5 * transition, -transition, transition / 2, transition, transition * 2, 4.5 * transition}) {
         worst = std::max(worst, checkJet(corridor, {offset, -1.5, 0}));
     }
     const Vec3 overlap(2 * transition, -1.5, 0);
     const auto tail = corridor.query(overlap);
-    assert(tail.value > 0 && tail.gradient.x() < -1 / 1.66);
+    assert(tail.value > 0 && tail.gradient.x() < -1 / 1.57);
     Vec3 point(0, -1.5, 0);
     const auto stationary = corridor.query(point);
     assert(stationary.value > 0 && stationary.gradient.norm() < 1e-14);
@@ -326,9 +326,9 @@ double derivativesAndRepair(const sc::Bounds& world) {
 void failures(const sc::Bounds& world) {
     const double nan = std::numeric_limits<double>::quiet_NaN();
     const double infinity = std::numeric_limits<double>::infinity();
-    const sc::ObstacleIndex empty({});
+    const sc::ObstacleMap empty({});
     const Path seed{{-1, 0, 0}, {1, 0, 0}};
-    using Options = SmoothUnionOptions;
+    using Options = Options;
     assert(Options{}.isValid());
     for (auto field : {&Options::budget_ms, &Options::local_progress, &Options::local_range,
                        &Options::robot_radius, &Options::safety_margin, &Options::certificate_margin}) {
@@ -357,11 +357,11 @@ void failures(const sc::Bounds& world) {
     options = {};
     options.max_cells = 0;
     assert(!options.isValid());
-    const auto invalid = SmoothUnionGenerator(options).generate(seed, empty, world);
+    const auto invalid = Generator(options).generate(seed, empty, world);
     assert(!invalid && invalid.status == sc::Status::InvalidInput && !invalid.message.empty());
     assert(invalid.corridor.empty() && invalid.corridor.witnessCell(Vec3::Zero()) == -1);
     assert(!invalid.corridor.contains(Vec3::Zero()));
-    assert(!sc::auditSmoothUnion(invalid.corridor, empty, world, {}));
+    assert(!sc::audit(invalid.corridor, empty, world, {}));
     try {
         invalid.corridor.repairField(-1, Vec3::Zero());
         assert(false);
@@ -370,37 +370,37 @@ void failures(const sc::Bounds& world) {
 
     // 输入错误与实体碰撞分开报告，闭线段中间碰撞不能只靠端点查出。
 
-    const SmoothUnionGenerator generator;
+    const Generator generator;
     for (const Path& path : {Path{}, Path{{0, 0, 0}}, Path{{0, 0, 0}, {0, 0, 0}}, Path{{nan, 0, 0}, {1, 0, 0}}}) {
         assert(generator.generate(path, empty, world).status == sc::Status::InvalidInput);
     }
     assert(generator.generate(seed, empty, {world.upper, world.lower}).status == sc::Status::InvalidInput);
     const sc::Bounds tight{{-1.2, -5, -5}, {5, 5, 5}};
     assert(generator.generate(seed, empty, tight).status == sc::Status::InsufficientClearance);
-    const auto points = sc::ObstacleIndex::fromPoints({{0, 0.2, 0}});
-    const auto voxels = sc::ObstacleIndex::fromOccupiedVoxels({{0, 0.36, 0}}, 0.25);
-    const sc::ObstacleIndex spheres({{{0, 0.6, 0}, 0.4}});
+    const auto points = sc::ObstacleMap::fromPoints({{0, 0.2, 0}});
+    const auto voxels = sc::ObstacleMap::fromOccupiedVoxels({{0, 0.36, 0}}, 0.25);
+    const sc::ObstacleMap spheres({{{0, 0.6, 0}, 0.4}});
     for (const auto* map : {&points, &voxels, &spheres}) {
         assert(generator.generate(seed, *map, world).status == sc::Status::SeedCollision);
     }
-    const auto close = sc::ObstacleIndex::fromPoints({{0, 0.251, 0}});
+    const auto close = sc::ObstacleMap::fromPoints({{0, 0.251, 0}});
     assert(generator.generate(seed, close, world).status == sc::Status::InsufficientClearance);
 
     // 资源失败不应发布已完成的前缀。
 
     options = {};
     options.budget_ms = 1e-12;
-    assert(SmoothUnionGenerator(options).generate(seed, empty, world).status == sc::Status::Timeout);
+    assert(Generator(options).generate(seed, empty, world).status == sc::Status::Timeout);
     options = {};
     options.max_cells = 1;
-    const auto limited = SmoothUnionGenerator(options).generate(seed, empty, world);
+    const auto limited = Generator(options).generate(seed, empty, world);
     assert(limited.status == sc::Status::Capacity && limited.corridor.empty());
     options.local_progress = 1;
-    assert(SmoothUnionGenerator(options).generate(seed, empty, world).status == sc::Status::Capacity);
+    assert(Generator(options).generate(seed, empty, world).status == sc::Status::Capacity);
     options = {};
     options.max_faces_per_cell = 6;
-    const auto wall = sc::ObstacleIndex::fromPoints({{0, 1, 0}});
-    assert(SmoothUnionGenerator(options).generate(seed, wall, world).status == sc::Status::Capacity);
+    const auto wall = sc::ObstacleMap::fromPoints({{0, 1, 0}});
+    assert(Generator(options).generate(seed, wall, world).status == sc::Status::Capacity);
 }
 
 /**
@@ -409,32 +409,32 @@ void failures(const sc::Bounds& world) {
  * @return 无返回值；漏掉碰撞球或错误认证时断言失败。
  */
 void largeSpheres(const sc::Bounds& world) {
-    SmoothUnionOptions options;
+    Options options;
     options.explore_rays = 0;
     constexpr double radius = 0x1p54;
-    const sc::ObstacleIndex sphere({{{0, radius + 4, 0}, radius}});
+    const sc::ObstacleMap sphere({{{0, radius + 4, 0}, radius}});
     const Path seed{{-1, 1.5, 0}, {1, 1.5, 0}};
-    const auto result = SmoothUnionGenerator(options).generate(seed, sphere, world);
+    const auto result = Generator(options).generate(seed, sphere, world);
     assert(result && result.corridor.totalFaces() == 7);
     assert(!result.corridor.contains({0, 4.25, 0}));
-    assert(sc::auditSmoothUnion(result.corridor, sphere, world, options));
+    assert(sc::audit(result.corridor, sphere, world, options));
 
     constexpr double scale = 0x1p63;
     const sc::Sphere point{{20.0 / 32, 21.0 / 32, 0}, 0};
-    const sc::ObstacleIndex near({point});
-    const sc::ObstacleIndex both({point, {{20 * scale, 21 * scale, 0}, 29 * scale}});
+    const sc::ObstacleMap near({point});
+    const sc::ObstacleMap both({point, {{20 * scale, 21 * scale, 0}, 29 * scale}});
     const sc::Bounds large{Vec3::Constant(-100000), Vec3::Constant(100000)};
     const Path vertical{{-20480, -21504, -1}, {-20480, -21504, 1}};
     options.local_range = 30000;
-    const SmoothUnionGenerator generator(options);
+    const Generator generator(options);
     const auto partial = generator.generate(vertical, near, large);
     const Vec3 collision{0.125, 0.125, 0};
     assert(partial && partial.corridor.contains(collision));
-    assert(sc::auditSmoothUnion(partial.corridor, near, large, options));
-    assert(!sc::auditSmoothUnion(partial.corridor, both, large, options));
+    assert(sc::audit(partial.corridor, near, large, options));
+    assert(!sc::audit(partial.corridor, both, large, options));
     const auto complete = generator.generate(vertical, both, large);
     assert(complete && !complete.corridor.contains(collision));
-    assert(sc::auditSmoothUnion(complete.corridor, both, large, options));
+    assert(sc::audit(complete.corridor, both, large, options));
 }
 
 /**
@@ -442,33 +442,33 @@ void largeSpheres(const sc::Bounds& world) {
  * @return 无返回值；构造或独立审计失败时断言失败。
  */
 void translatedGeometry() {
-    SmoothUnionOptions options;
+    Options options;
     options.explore_rays = 0;
-    const SmoothUnionGenerator generator(options);
+    const Generator generator(options);
     const sc::Bounds world{{-10, 99990, -10}, {10, 100010, 10}};
     const Path seed{{-1, 99999, 0}, {1, 99999, 0}};
     const Path centers{{0, 100000, 0}};
-    const auto points = sc::ObstacleIndex::fromPoints(centers);
-    const auto voxels = sc::ObstacleIndex::fromOccupiedVoxels(centers, 0.25);
+    const auto points = sc::ObstacleMap::fromPoints(centers);
+    const auto voxels = sc::ObstacleMap::fromOccupiedVoxels(centers, 0.25);
     for (const auto* map : {&points, &voxels}) {
         const auto result = generator.generate(seed, *map, world);
-        assert(result && sc::auditSmoothUnion(result.corridor, *map, world, options));
+        assert(result && sc::audit(result.corridor, *map, world, options));
     }
 
     constexpr double boundary = 0x1p32 + 8;
     const sc::Bounds large{{-10, -boundary, -10}, {10, boundary, 10}};
-    const sc::ObstacleIndex empty({});
+    const sc::ObstacleMap empty({});
     for (double height : {boundary - 1, 1 - boundary}) {
         const auto result = generator.generate({{-1, height, 0}, {1, height, 0}}, empty, large);
-        assert(result && sc::auditSmoothUnion(result.corridor, empty, large, options));
+        assert(result && sc::audit(result.corridor, empty, large, options));
     }
 
     options.robot_radius = 0x1p54;
     options.safety_margin = 1;
     const Vec3 limit = Vec3::Constant(options.robot_radius + 4);
     const sc::Bounds tight{-limit, limit};
-    const auto result = SmoothUnionGenerator(options).generate({{-1, 0, 0}, {1, 0, 0}}, empty, tight);
-    assert(result && sc::auditSmoothUnion(result.corridor, empty, tight, options));
+    const auto result = Generator(options).generate({{-1, 0, 0}, {1, 0, 0}}, empty, tight);
+    assert(result && sc::audit(result.corridor, empty, tight, options));
 }
 
 /**
@@ -477,17 +477,17 @@ void translatedGeometry() {
  * @return 无返回值；封顶、原种子或引导线偏离内核时断言失败。
  */
 void roundedSpans(const sc::Bounds& world) {
-    SmoothUnionOptions options;
+    Options options;
     options.explore_rays = 0;
-    const SmoothUnionGenerator generator(options);
+    const Generator generator(options);
     const Path seed{{-3, 0, 0}, {0, 0.7, 0}, {3, 0, 0}};
-    const sc::ObstacleIndex empty({});
+    const sc::ObstacleMap empty({});
     const auto merged = generator.generate(seed, empty, world);
     assert(merged && merged.corridor.primaryCellCount() == 1);
     const auto corridor = merged.corridor;
     const auto& cell = corridor.cells().front();
     assert(cell.cap_width > 2 && corridor.blendWidth() > 0.088);
-    assert(sc::auditSmoothUnion(corridor, empty, world, options));
+    assert(sc::audit(corridor, empty, world, options));
     for (const auto& point : seed) {
         assert(corridor.repairField(0, point).value < 0);
     }
@@ -502,10 +502,10 @@ void roundedSpans(const sc::Bounds& world) {
     assert(checkJet(corridor, rounded) < 1e-8);
     assert(checkJet(corridor, cell.upper) < 1e-8);
 
-    const auto blocked = sc::ObstacleIndex::fromPoints({Vec3::Zero()});
+    const auto blocked = sc::ObstacleMap::fromPoints({Vec3::Zero()});
     const auto split = generator.generate(seed, blocked, world);
     assert(split && split.corridor.primaryCellCount() == 2);
-    assert(sc::auditSmoothUnion(split.corridor, blocked, world, options));
+    assert(sc::audit(split.corridor, blocked, world, options));
     assert(!split.corridor.contains(Vec3::Zero()));
     for (int index = 0; index < 2; ++index) {
         const auto& part = split.corridor.cells()[index];
@@ -527,9 +527,9 @@ void indexedField() {
     for (int index = -60; index <= 60; ++index) {
         centers.emplace_back(index, 1.6 + 0.4 * std::cos(index), std::sin(index));
     }
-    const auto map = sc::ObstacleIndex::fromOccupiedVoxels(centers, 0.25);
-    const auto result = SmoothUnionGenerator().generate(seed, map, world);
-    assert(result && sc::auditSmoothUnion(result.corridor, map, world, {}));
+    const auto map = sc::ObstacleMap::fromOccupiedVoxels(centers, 0.25);
+    const auto result = Generator().generate(seed, map, world);
+    assert(result && sc::audit(result.corridor, map, world, {}));
     const auto copy = result.corridor;
     assert(copy.primaryCellCount() > 16 && copy.cellCount() > copy.primaryCellCount());
     for (int index = -10; index <= 10; ++index) {
@@ -544,12 +544,12 @@ void indexedField() {
  * @return 无返回值；退化切向、容量或非有限求值问题触发断言。
  */
 void edgeCases(const sc::Bounds& world) {
-    const sc::ObstacleIndex empty({});
-    SmoothUnionOptions exact;
+    const sc::ObstacleMap empty({});
+    Options exact;
     exact.explore_rays = 0;
     exact.local_progress = 0.1;
     exact.max_cells = 10;
-    const auto split = SmoothUnionGenerator(exact).generate({Vec3::Zero(), Vec3::UnitX()}, empty, world);
+    const auto split = Generator(exact).generate({Vec3::Zero(), Vec3::UnitX()}, empty, world);
     assert(split && split.corridor.primaryCellCount() == 10);
     Vec3 previous = Vec3::Zero();
     for (const auto& cell : split.corridor.cells()) {
@@ -558,25 +558,25 @@ void edgeCases(const sc::Bounds& world) {
         previous = cell.last;
     }
     assert(previous == Vec3::UnitX());
-    assert(sc::auditSmoothUnion(split.corridor, empty, world, exact));
-    const auto straight = SmoothUnionGenerator().generate({{-8, 0, 0}, {8, 0, 0}}, empty, world);
+    assert(sc::audit(split.corridor, empty, world, exact));
+    const auto straight = Generator().generate({{-8, 0, 0}, {8, 0, 0}}, empty, world);
     assert(straight && straight.corridor.primaryCellCount() == 3);
     const Vec3 invalid = Vec3::Constant(std::numeric_limits<double>::quiet_NaN());
     assert(!straight.corridor.contains(invalid) && straight.corridor.witnessCell(invalid) == -1);
     const Path reversal{{0, 0, -1}, {0, 0, 1}, {0, 0, 1}, {0, 0, -1}};
-    const auto result = SmoothUnionGenerator().generate(reversal, empty, world);
+    const auto result = Generator().generate(reversal, empty, world);
     assert(result && result.corridor.primaryCellCount() == 2);
-    assert(sc::auditSmoothUnion(result.corridor, empty, world, {}));
+    assert(sc::audit(result.corridor, empty, world, {}));
     assert(result.corridor.contains(reversal[1]));
 
     // 反复走同一直段使所有单元同时激活；圆周点使单体内所有障碍面同时激活。
 
     constexpr std::size_t count = 520;
-    SmoothUnionOptions options;
+    Options options;
     options.explore_rays = 0;
     options.max_cells = count;
     options.max_faces_per_cell = count + 6;
-    const SmoothUnionGenerator generator(options);
+    const Generator generator(options);
     Path path{{-1, 0, 0}};
     Path ring;
     for (std::size_t index = 0; index < count; ++index) {
@@ -588,25 +588,25 @@ void edgeCases(const sc::Bounds& world) {
     assert(repeated && repeated.corridor.cellCount() == count);
     assert(repeated.corridor.contains(Vec3::Zero()));
     assert(checkJet(repeated.corridor, {0, 4, 0}) < 1e-7);
-    const auto cloud = sc::ObstacleIndex::fromPoints(ring);
+    const auto cloud = sc::ObstacleMap::fromPoints(ring);
     const auto cylinder = generator.generate({path[0], path[1]}, cloud, world);
     assert(cylinder && cylinder.corridor.totalFaces() == count + 6);
     assert(cylinder.corridor.contains(Vec3::Zero()));
     assert(checkJet(cylinder.corridor, {0, 0.001, 0.001}) < 1e-7);
-    assert(sc::auditSmoothUnion(cylinder.corridor, cloud, world, options));
+    assert(sc::audit(cylinder.corridor, cloud, world, options));
 
     // 大坐标点积近抵消时，查询不得把已审计隔离的障碍点误判为走廊内部。
     {
         const Vec3 obstacle(-4503599627370506.0, 2251799813685238.0, 2251799813685268.0);
         const sc::Bounds huge_world{obstacle - Vec3::Constant(16), obstacle + Vec3::Constant(16)};
-        const auto single = sc::ObstacleIndex::fromPoints({obstacle});
-        SmoothUnionOptions huge_options;
+        const auto single = sc::ObstacleMap::fromPoints({obstacle});
+        Options huge_options;
         huge_options.local_range = 2.125;
         huge_options.explore_rays = 0;
-        const auto huge = SmoothUnionGenerator(huge_options).generate(
+        const auto huge = Generator(huge_options).generate(
             {obstacle - Vec3::Constant(4), obstacle - Vec3::Constant(2)}, single, huge_world);
         assert(huge);
-        assert(sc::auditSmoothUnion(huge.corridor, single, huge_world, huge_options));
+        assert(sc::audit(huge.corridor, single, huge_world, huge_options));
         assert(!huge.corridor.contains(obstacle));
         assert(huge.corridor.query(obstacle).value > 0);
         assert(huge.corridor.repairField(0, obstacle).value > 0);
@@ -615,17 +615,125 @@ void edgeCases(const sc::Bounds& world) {
     // 窄全局带宽与中等大坐标叠加时，双带宽损失回收不得因双精度舍入突破严格内接。
     {
         const sc::Bounds tight_world{{799990.0, -600010.0, -0.252000101}, {800010.0, -599990.0, 20.0}};
-        const auto single = sc::ObstacleIndex::fromPoints({{800000.0, -600000.0, 11.0}});
-        SmoothUnionOptions tight_options;
+        const auto single = sc::ObstacleMap::fromPoints({{800000.0, -600000.0, 11.0}});
+        Options tight_options;
         tight_options.explore_rays = 0;
-        const auto tight = SmoothUnionGenerator(tight_options).generate(
+        const auto tight = Generator(tight_options).generate(
             {{799999.25, -600001.0, 0.0}, {799999.25, -600001.0, 12.0}}, single, tight_world);
         assert(tight);
-        assert(sc::auditSmoothUnion(tight.corridor, single, tight_world, tight_options));
+        assert(sc::audit(tight.corridor, single, tight_world, tight_options));
         const Vec3 outside(799999.8487999394, -600000.2016000795, 11.0);
         assert(!tight.corridor.contains(outside));
         assert(tight.corridor.query(outside).value > 0);
     }
+}
+
+/** @brief 大坐标下不得发布丢失原始顶点或引导线的走廊，安全的合段仍可用。 */
+void cancellationInCore() {
+    constexpr double x = 0x1p50;
+    constexpr double y = -x + 0.25;
+    const Vec3 center{x, y, 0};
+    const sc::Bounds world{center - Vec3::Constant(16), center + Vec3::Constant(16)};
+    const auto map = sc::ObstacleMap::fromPoints({{x + 0.25, y + 0.25, 0}});
+    const Path seed{{x, y, -1}, {x, y, 1}};
+    Options options;
+    options.robot_radius = 0.3;
+    options.explore_rays = 0;
+    const auto tight = Generator(options).generate(seed, map, world);
+    assert(!tight && tight.corridor.empty());
+
+    options.robot_radius = 0.05;
+    const Path merged{seed.front(), center, seed.back()};
+    const auto safe = Generator(options).generate(merged, map, world);
+    assert(safe && safe.corridor.primaryCellCount() == 1);
+    assert(sc::audit(safe.corridor, map, world, options));
+    for (const auto& point : merged) {
+        assert(safe.corridor.repairField(0, point).value < 0);
+    }
+    for (const auto& control : safe.corridor.spine().front()) {
+        assert(safe.corridor.contains(control));
+    }
+}
+
+/** @brief 分别隔离净空求和向下舍入和世界界相减向上舍入的失证情形。 */
+void directedClearance() {
+    constexpr double radius = 0x1p70;
+    const sc::Bounds world{Vec3::Constant(-2 * radius), {radius, 2 * radius, 2 * radius}};
+    const sc::ObstacleMap empty({});
+    const Path seed{{-0.5, -1, 0}, {-0.5, 1, 0}};
+    Options options;
+    options.explore_rays = 0;
+    options.robot_radius = radius;
+    options.safety_margin = 1;
+    options.certificate_margin = 0;
+    const auto result = Generator(options).generate(seed, empty, world);
+    assert(!result && result.status == sc::Status::InsufficientClearance);
+
+    Options small;
+    small.explore_rays = 0;
+    small.local_range = 0.125;
+    const auto left = Generator(small).generate(seed, empty, world);
+    assert(left && !sc::audit(left.corridor, empty, world, options));
+    options.safety_margin = 0;
+    options.certificate_margin = 1;
+    assert(!sc::audit(left.corridor, empty, world, options));
+    options.certificate_margin = 0;
+    assert(sc::audit(left.corridor, empty, world, options));
+    const auto right = Generator(small).generate({{0, -1, 0}, {0, 1, 0}}, empty, world);
+    assert(right && !sc::audit(right.corridor, empty, world, options));
+}
+
+/** @brief 校验框面和障碍面同时激活时零点两侧的逐位一致性。 */
+void singleCellSign() {
+    Options options;
+    options.explore_rays = 0;
+    options.local_range = 2;
+    const auto map = sc::ObstacleMap::fromPoints({{0, 0.75, 0}});
+    const sc::Bounds world{Vec3::Constant(-10), Vec3::Constant(10)};
+    const auto result = Generator(options).generate({{-1, 0, 0}, {1, 0, 0}}, map, world);
+    assert(result && result.corridor.cellCount() == 1);
+    const Vec3 boundary{0, 0.41206855233528811, 2.4724100000000004};
+    assert(std::abs(result.corridor.query(boundary).value) < 1e-14);
+    for (const auto& point : Path{{0, 0.16471586040008562, 2.6224000000000003}, boundary,
+                                  {0, std::nextafter(boundary.y(), 0.0), boundary.z()},
+                                  {0, std::nextafter(boundary.y(), 1.0), boundary.z()}}) {
+        const auto repair = result.corridor.repairField(0, point);
+        const auto jet = result.corridor.query(point);
+        assert(jet.value == repair.value && jet.gradient == repair.gradient);
+        assert(result.corridor.contains(point) == (repair.value <= 0));
+    }
+}
+
+/** @brief 超过一次轮询间隔的面表必须在内层响应已过期的时限。 */
+void faceDeadlines() {
+    namespace impl = sc::detail;
+    impl::Draft cell;
+    cell.first = Vec3::Zero();
+    cell.last = Vec3::UnitX();
+    cell.faces.resize(2048, {Vec3::UnitX(), 3});
+    const auto expectTimeout = [](auto work) {
+        impl::Deadline expired(1, impl::Clock::now() - std::chrono::seconds(1));
+        try {
+            work(expired);
+            assert(false);
+        } catch (const impl::DeadlineExceeded&) {
+        }
+    };
+    expectTimeout([&](auto& deadline) { impl::clearance(cell, deadline); });
+    expectTimeout([&](auto& deadline) { impl::reach(cell, cell.first, cell.last, 0, deadline); });
+    expectTimeout([&](auto& deadline) { impl::guide({cell}, 0.1, deadline); });
+    expectTimeout([&](auto& deadline) {
+        impl::Jets scratch;
+        impl::cellField(cell, cell.first, {}, scratch, true, &deadline);
+    });
+    cell.lower = Vec3::Constant(-3);
+    cell.upper = Vec3::Constant(3);
+    impl::Draft probe;
+    for (int axis = 0; axis < 3; ++axis) {
+        probe.faces.push_back({Vec3::Unit(axis), 1});
+        probe.faces.push_back({-Vec3::Unit(axis), 1});
+    }
+    expectTimeout([&](auto& deadline) { impl::extends(probe, {cell}, deadline); });
 }
 
 } // namespace
@@ -642,6 +750,10 @@ int main() {
     overhangingCorner();
     largeSpheres(world);
     translatedGeometry();
+    cancellationInCore();
+    directedClearance();
+    singleCellSign();
+    faceDeadlines();
     roundedSpans(world);
     indexedField();
     edgeCases(world);

@@ -1,5 +1,4 @@
 #include <SweepCorridor/InverseQuery.hpp>
-#include <SweepCorridor/SmoothUnion.hpp>
 #include <iostream>
 int main() {
   namespace sc=SweepCorridor;
@@ -15,11 +14,6 @@ int main() {
   sc::InverseQuery inverse(result.corridor);
   const auto residual=inverse(section.point({1.2,.3}),.5);
   if(!residual.valid||residual.radial<=0)return 2;
-  const auto smooth = sc::SmoothUnionGenerator().generate(seed, map, bounds);
-  if (!smooth || !smooth.corridor.contains(seed.front()) ||
-      !sc::auditSmoothUnion(smooth.corridor, map, bounds, {})) {
-      return 3;
-  }
   std::cout<<result.corridor.pieces()<<" spans; q="<<constraint.value
            <<"; plane residual="<<constraint.plane_residual<<'\n';
 }

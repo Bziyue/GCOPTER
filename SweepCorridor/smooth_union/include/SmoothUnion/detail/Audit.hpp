@@ -1,8 +1,28 @@
 #pragma once
 
 #include "Field.hpp"
+#include "ObstacleMap.hpp"
 
-namespace SweepCorridor::internal::smooth_union {
+namespace SmoothUnion::detail {
+
+/**
+ * @brief 按绝对值降序用 FastTwoSum 取加法残差，仅在向下舍入时向上补一格。
+ * @param a 第一个有限加数（米）。
+ * @param b 第二个有限加数（米）。
+ * @return 和的保守上界（米），精确可表示的和保持不变。
+ */
+inline long double upperSum(long double a, long double b) {
+    if (std::abs(a) < std::abs(b)) {
+        std::swap(a, b);
+    }
+    const long double sum = a + b;
+    return b > sum - a ? std::nextafter(sum, std::numeric_limits<long double>::infinity()) : sum;
+}
+
+/** @brief 累加三项净空。 @param options 有效生成参数。 @return 所需净空上界（米）。 */
+inline long double requiredPadding(const Options& options) {
+    return upperSum(upperSum(options.robot_radius, options.safety_margin), options.certificate_margin);
+}
 
 /** @brief 扣除实体支撑半宽和净空后的截距上限，以及投影计算的绝对误差界（米）。 */
 struct Projection {
@@ -46,23 +66,24 @@ inline Projection projectionLimit(const Vec3& normal, const Sphere& obstacle, lo
  * @param padding 需要认证的总净空（米），非负。
  * @return 框面完整、局部框有序且满足界内净空、所有面有效时为真。
  */
-inline bool auditBox(const SmoothUnionCell& cell, const Bounds& world, long double padding) {
+inline bool auditBox(const Cell& cell, const Bounds& world, long double padding) {
     constexpr double unit_tolerance = 1e-12;
-    if (cell.faces.size() < box_faces || !cell.lower.allFinite() || !cell.upper.allFinite() ||
+    if (cell.faceCount() < box_faces || !cell.lower.allFinite() || !cell.upper.allFinite() ||
         (cell.lower.array() >= cell.upper.array()).any()) {
         return false;
     }
     for (int axis = 0; axis < cell.lower.size(); ++axis) {
-        const auto& positive = cell.faces[2 * axis];
-        const auto& negative = cell.faces[2 * axis + 1];
+        const auto& positive = cell.face(2 * axis);
+        const auto& negative = cell.face(2 * axis + 1);
         if (positive.normal != Vec3::Unit(axis) || positive.bound != cell.upper[axis] ||
             negative.normal != -Vec3::Unit(axis) || negative.bound != -cell.lower[axis] ||
-            static_cast<long double>(cell.lower[axis]) - world.lower[axis] < padding ||
-            static_cast<long double>(world.upper[axis]) - cell.upper[axis] < padding) {
+            !(-upperSum(world.lower[axis], -cell.lower[axis]) >= padding) ||
+            !(-upperSum(cell.upper[axis], -world.upper[axis]) >= padding)) {
             return false;
         }
     }
-    for (const auto& face : cell.faces) {
+    for (std::size_t index = 0; index < cell.faceCount(); ++index) {
+        const auto face = cell.face(index);
         if (!face.normal.allFinite() || !std::isfinite(face.bound) ||
             std::abs(face.normal.norm() - 1) > unit_tolerance) {
             return false;
@@ -79,9 +100,10 @@ inline bool auditBox(const SmoothUnionCell& cell, const Bounds& world, long doub
  * @param padding 要求的实体净空（米）。
  * @return 存在同一面满足完整实体净空时为真，不拼接不同面的角点见证。
  */
-inline bool separated(const SmoothUnionCell& cell, const Sphere& obstacle, long double half,
+inline bool separated(const Cell& cell, const Sphere& obstacle, long double half,
                       long double padding) {
-    for (const auto& face : cell.faces) {
+    for (std::size_t index = 0; index < cell.faceCount(); ++index) {
+        const auto face = cell.face(index);
         if (projectionLimit(face.normal, obstacle, half, padding).separates(face.bound)) {
             return true;
         }
@@ -89,9 +111,9 @@ inline bool separated(const SmoothUnionCell& cell, const Sphere& obstacle, long 
     return false;
 }
 
-} // namespace SweepCorridor::internal::smooth_union
+} // namespace SmoothUnion::detail
 
-namespace SweepCorridor {
+namespace SmoothUnion {
 
 /**
  * @brief 从导出几何和原始地图独立审计连续并集的障碍及世界界净空。
@@ -101,32 +123,36 @@ namespace SweepCorridor {
  * @param options 有效配置，按机体、安全及证书三项之和（米）审计，不计生成时限。
  * @return 所有单元均通过时为真；非法输入、框面缺失或任一实体无同面见证时为假。
  */
-inline bool auditSmoothUnion(const SmoothUnionCorridor& corridor, const ObstacleIndex& map,
-                             const Bounds& bounds, const SmoothUnionOptions& options) {
+inline bool audit(const Corridor& corridor, const ObstacleMap& map,
+                  const Bounds& bounds, const Options& options) {
     if (corridor.empty() || !options.isValid() || !bounds.lower.allFinite() || !bounds.upper.allFinite() ||
         (bounds.lower.array() >= bounds.upper.array()).any()) {
         return false;
     }
-    const long double padding = static_cast<long double>(options.robot_radius) + options.safety_margin +
-                                options.certificate_margin;
-    const Vec3 pad = Vec3::Constant(std::nextafter(static_cast<double>(padding),
-                                                   internal::smooth_union::infinity));
+    const long double padding = detail::requiredPadding(options);
+    if (!std::isfinite(padding)) {
+        return false;
+    }
 
     // 重新从导出框发起宽相；未命中者至少被一个轴向框面完整隔开。
 
-    std::vector<int> ids;
     for (const auto& cell : corridor.cells()) {
-        if (!internal::smooth_union::auditBox(cell, bounds, padding)) {
+        if (!detail::auditBox(cell, bounds, padding)) {
             return false;
         }
-        map.query(cell.lower - pad, cell.upper + pad, ids);
-        for (int id : ids) {
-            if (!internal::smooth_union::separated(cell, map.obstacles()[id], map.voxelHalfWidth(), padding)) {
-                return false;
+        const auto check = [&](const ObstacleMap::Packet& packet, const Vec3&, const Vec3&) {
+            for (int id = packet.begin; id < packet.end; ++id) {
+                if (!detail::separated(cell, map.obstacles()[id], map.voxelHalfWidth(), padding)) {
+                    return false;
+                }
             }
+            return true;
+        };
+        if (!map.visitPackets(cell.lower, cell.upper, static_cast<double>(padding), check)) {
+            return false;
         }
     }
     return true;
 }
 
-} // namespace SweepCorridor
+} // namespace SmoothUnion

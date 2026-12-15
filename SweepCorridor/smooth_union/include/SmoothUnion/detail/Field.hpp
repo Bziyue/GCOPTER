@@ -1,16 +1,21 @@
 #pragma once
 
+#include "Runtime.hpp"
 #include "Types.hpp"
 #include <algorithm>
+#include <bit>
+#include <cstdint>
 
-namespace SweepCorridor::internal::smooth_union {
+namespace SmoothUnion::detail {
 
 inline constexpr double pi = 3.14159265358979323846;
 inline constexpr double field_inset = pi * 1e-12; ///< 严格内缩偏置（米）。
 inline constexpr double cap_loss_ratio = 0.4; ///< 六面封顶相对硬最大值的损失上界，以带宽为单位。
 inline constexpr double infinity = std::numeric_limits<double>::infinity();
-inline constexpr double support_ratio = 4; ///< 并集宽、窄两层的带宽比。
-inline constexpr double correction = 0.33; ///< 不超过 1 / (support_ratio - 1)，保留正则化损失的安全余量。
+inline constexpr double high_coord_threshold = 1e6; ///< 视点和场查询均启用高精度投影的坐标尺度（米）。
+inline constexpr double support_ratio = 4.5; ///< 并集宽、窄两层的带宽比。
+inline constexpr double correction = 0.285; ///< 不超过 1 / (support_ratio - 1)，保留正则化损失的安全余量。
+inline constexpr double residual = 1 - correction * (support_ratio - 1); ///< 由凹性保证的最小剩余损失比例。
 
 /** @brief 调用内小缓冲；常见活动集不分配，超过栈容量才转入可复用的动态存储。 */
 class Jets {
@@ -21,6 +26,15 @@ class Jets {
     std::array<Term, 48> local_;
     std::vector<Term> extra_;
     std::size_t count_ = 0;
+
+    /** @brief 仅极大活动集溢出时复制到可增长缓冲。 @param term 追加项。 */
+    void grow(const Term& term) {
+        if (count_ == local_.size()) {
+            extra_.reserve(2 * local_.size());
+            extra_.assign(local_.begin(), local_.end());
+        }
+        extra_.push_back(term);
+    }
 
 public:
     /** @brief 清空活动项，保留慢路径容量。 */
@@ -47,15 +61,31 @@ public:
         if (count_ < local_.size()) {
             local_[count_] = {value, gradient};
         } else {
-            if (count_ == local_.size()) {
-                extra_.reserve(2 * local_.size());
-                extra_.assign(local_.begin(), local_.end());
-            }
-            extra_.push_back({value, gradient});
+            grow({value, gradient});
         }
         ++count_;
     }
 };
+
+/**
+ * @brief 二项活动集的闭式解；归一化间距 d 的较小权重为 (1 − |d|√(2 − d²))/2。
+ * @param a 首项。
+ * @param b 次项，两项差的绝对值不超过带宽。
+ * @param width 正带宽（米）。
+ * @param minimum 为真求并集下确界，否则求面上确界。
+ * @return 平滑包络值与解析梯度。
+ */
+inline FieldJet pairField(const auto& a, const auto& b, double width, bool minimum) {
+    const double sign = minimum ? -1.0 : 1.0;
+    const double delta = b.value - a.value;
+    const double d = delta / width;
+    const double square = 2 - d * d;
+    const double root = std::sqrt(square);
+    const double weight = 0.5 * (1 + sign * d * root);
+    const double offset = minimum ? 0.0 : 2.0 / 3;
+    const double shift = delta * 0.5 + sign * width * (offset - square * root / 6);
+    return {a.value + shift, (1 - weight) * a.gradient + weight * b.gradient};
+}
 
 /**
  * @brief 从单纯形约束闭式求面上包络 U 或并集上包络 D 及其世界梯度。
@@ -87,13 +117,7 @@ inline FieldJet envelope(Jets& jets, double peak, double width, std::size_t sort
     }
     const double offset = minimum ? 0.0 : 2.0 / 3.0;
     if (end == begin + 2) {
-        const double distance = sign * (begin[0].value - begin[1].value) / width;
-        const double root = std::sqrt(2 - distance * distance);
-        const double first = (root + distance) / 2;
-        const double second = (root - distance) / 2;
-        const double moment = first * first * first + second * second * second;
-        return {peak + sign * width * (moment / 3 - std::max(first, second) + offset),
-                first * first * begin[0].gradient + second * second * begin[1].gradient};
+        return pairField(begin[0], begin[1], width, minimum);
     }
     if (!minimum) {
         std::sort(begin, end, [](const auto& left, const auto& right) {
@@ -105,26 +129,28 @@ inline FieldJet envelope(Jets& jets, double peak, double width, std::size_t sort
 
     double sum = 0;
     double squares = 0;
-    double threshold = 1;
+    const double inverse = 1 / width;
     auto stop = begin + 1;
     for (; stop != end; ++stop) {
-        const double distance = gap(*stop) / width;
-        if (distance >= threshold) {
+        const double distance = gap(*stop) * inverse;
+        // 在下一个间隙处直接测试归一化方程的左端，只对最终活动集开一次方。
+        const double count = static_cast<double>(stop - begin);
+        if (distance * (count * distance - 2 * sum) + squares >= 1) {
             break;
         }
         sum += distance;
         squares += distance * distance;
-        const double count = static_cast<double>(stop - begin + 1);
-        const double discriminant = sum * sum + count * (1 - squares);
-        threshold = (sum + std::sqrt(std::max(0.0, discriminant))) / count;
     }
+    const double count = static_cast<double>(stop - begin);
+    const double discriminant = sum * sum + count * (1 - squares);
+    const double threshold = (sum + std::sqrt(std::max(0.0, discriminant))) / count;
 
     // 最优权重为正部平方；切换时权重与一阶导数同时归零。
 
     Vec3 gradient = Vec3::Zero();
     double moment = 0;
     for (auto item = begin; item != stop; ++item) {
-        const double root = std::max(0.0, threshold - gap(*item) / width);
+        const double root = std::max(0.0, threshold - gap(*item) * inverse);
         const double weight = root * root;
         gradient += weight * item->gradient;
         moment += weight * root;
@@ -142,7 +168,6 @@ inline FieldJet envelope(Jets& jets, double peak, double width, std::size_t sort
 inline FieldJet unionField(Jets& jets, double best, double width) {
     static_assert(correction > 0 && correction * (support_ratio - 1) < 1);
     constexpr double scale = 1 / (1 + 2 * correction);
-    constexpr double residual = 1 - correction * (support_ratio - 1);
     const double support = support_ratio * width;
     auto begin = jets.begin();
     auto end = std::remove_if(begin, begin + jets.size(), [=](const auto& jet) {
@@ -150,6 +175,16 @@ inline FieldJet unionField(Jets& jets, double best, double width) {
     });
     if (end == begin + 1) {
         return {scale * (best + residual * 2 * width / 3 + field_inset), scale * begin->gradient};
+    }
+    if (end == begin + 2) {
+        const auto& a = begin[0];
+        const auto& b = begin[1];
+        const auto wide = pairField(a, b, support, true);
+        const auto narrow = std::abs(a.value - b.value) < width ? pairField(a, b, width, true) :
+                            FieldJet{best + 2 * width / 3, a.value < b.value ? a.gradient : b.gradient};
+        const double value = narrow.value + correction * (narrow.value - wide.value);
+        const Vec3 gradient = narrow.gradient + correction * (narrow.gradient - wide.gradient);
+        return {scale * (value + field_inset), scale * gradient};
     }
     if (std::all_of(begin, end, [best](const auto& jet) { return jet.value == best; })) {
         Vec3 sum = Vec3::Zero();
@@ -181,7 +216,7 @@ inline FieldJet unionField(Jets& jets, double best, double width) {
  * @param[in,out] scratch 本次调用的活动面缓冲。
  * @return 不小于任一框面距离的凸 C² 场微分。
  */
-inline FieldJet capField(const SmoothUnionCell& cell, const Vec3& point, double lower, Jets& scratch) {
+inline FieldJet capField(const Geometry& cell, const Vec3& point, double lower, Jets& scratch) {
     if (!std::isfinite(lower)) {
         return {infinity, Vec3::Zero()};
     }
@@ -218,7 +253,9 @@ inline FieldJet capField(const SmoothUnionCell& cell, const Vec3& point, double 
         const int axis = static_cast<int>(index / 2);
         const double value = index % 2 ? cell.lower[axis] - point[axis] : point[axis] - cell.upper[axis];
         if (lower - value < cell.cap_width) {
-            scratch.add(value, cell.faces[index].normal);
+            Vec3 normal = Vec3::Zero();
+            normal[axis] = index % 2 ? -1 : 1;
+            scratch.add(value, normal);
         }
     }
     if (scratch.size() == 1) {
@@ -233,7 +270,7 @@ inline FieldJet capField(const SmoothUnionCell& cell, const Vec3& point, double 
  * @param point 有限世界点（米）。
  * @return 保守偏大的有向距离（米），不向不安全侧舍入。
  */
-inline double safeSignedDistance(const SmoothUnionFace& face, const Vec3& point) {
+inline double safeSignedDistance(const Face& face, const Vec3& point) {
     constexpr long double roundoff = 16 * std::numeric_limits<long double>::epsilon();
     const auto normal = face.normal.cast<long double>().eval();
     const auto products = normal.cwiseProduct(point.cast<long double>()).eval();
@@ -249,16 +286,20 @@ inline double safeSignedDistance(const SmoothUnionFace& face, const Vec3& point)
  * @param cap 同框共享的圆角封顶场微分。
  * @param[in,out] scratch 调用方独占的面微分缓冲区，内容将被覆盖。
  * @param precise 为真时改用长双精度保守面距离防止大坐标点积抵消。
+ * @param deadline 生成阶段的时限，独立查询时为空。
  * @return U 的值和梯度。
  */
-inline FieldJet cellField(const SmoothUnionCell& cell, const Vec3& point, const FieldJet& cap, Jets& scratch,
-                          bool precise = false) {
-    const auto distance = [&](const SmoothUnionFace& face) {
+inline FieldJet cellField(const auto& cell, const Vec3& point, const FieldJet& cap, Jets& scratch,
+                          bool precise = false, Deadline* deadline = nullptr) {
+    const auto distance = [&](const Face& face) {
+        if (deadline) {
+            deadline->obstacle();
+        }
         return precise ? safeSignedDistance(face, point) : face.signedDistance(point);
     };
     double peak = cap.value;
-    for (std::size_t index = box_faces; index < cell.faces.size(); ++index) {
-        const double value = distance(cell.faces[index]);
+    for (std::size_t index = box_faces; index < cell.faceCount(); ++index) {
+        const double value = distance(cell.face(index));
         if (std::isnan(value) || value == infinity) {
             return {infinity, Vec3::Zero()};
         }
@@ -268,8 +309,8 @@ inline FieldJet cellField(const SmoothUnionCell& cell, const Vec3& point, const 
     if (peak - cap.value < cell.face_width) {
         scratch.add(cap.value, cap.gradient);
     }
-    for (std::size_t index = box_faces; index < cell.faces.size(); ++index) {
-        const auto& face = cell.faces[index];
+    for (std::size_t index = box_faces; index < cell.faceCount(); ++index) {
+        const auto& face = cell.face(index);
         const double value = distance(face);
         if (peak - value < cell.face_width) {
             scratch.add(value, face.normal);
@@ -284,14 +325,14 @@ inline FieldJet cellField(const SmoothUnionCell& cell, const Vec3& point, const 
     return envelope(scratch, peak, cell.face_width);
 }
 
-} // namespace SweepCorridor::internal::smooth_union
+} // namespace SmoothUnion::detail
 
-namespace SweepCorridor {
+namespace SmoothUnion {
 
 /** @brief 不可变的严格内接 C² 并集场与独立三次引导线；并发查询不共享工作区。 */
-class SmoothUnionCorridor {
-    friend class SmoothUnionGenerator;
-    std::vector<SmoothUnionCell> cells_;
+class Corridor {
+    friend class Generator;
+    std::vector<Cell> cells_;
     std::vector<std::array<Vec3, 4>> spine_;
     std::vector<std::size_t> auxiliary_ends_; ///< 各主单元的同框辅助单元连续区间右开端点。
     double blend_ = 0;
@@ -312,28 +353,8 @@ class SmoothUnionCorridor {
 
     static constexpr std::size_t pack_limit = 16; ///< 单次扫描最多缓存的四面包数。
 
-    /** @brief 同一单元连续四个障碍面按系数分列；尾包空槽的距离为负无穷。 */
-    struct Planes {
-        Eigen::Array4d normal_x = Eigen::Array4d::Zero();
-        Eigen::Array4d normal_y = Eigen::Array4d::Zero();
-        Eigen::Array4d normal_z = Eigen::Array4d::Zero();
-        Eigen::Array4d bound = Eigen::Array4d::Constant(internal::smooth_union::infinity);
-
-        /**
-         * @brief 一次计算同一单元的四个距离，避免筛选后重算点积。
-         * @param point 有限世界点（米）。
-         * @return 四个有向距离（米），尾部空槽为负无穷。
-         */
-        Eigen::Array4d distances(const Vec3& point) const {
-            return normal_x * point.x() + (normal_y * point.y() + normal_z * point.z()) - bound;
-        }
-    };
-    std::vector<Planes> planes_;
-    std::vector<std::size_t> offsets_;
     bool large_coords_ = false; ///< 存在大坐标框或剩余内缩小到舍入误差量级时走高精度回退。
-    double precise_scale_ = high_coord_threshold;
-
-    static constexpr double high_coord_threshold = 1e6;
+    double precise_scale_ = detail::high_coord_threshold;
 
     /**
      * @brief 将四个有向距离与活动带比较，位序与面序一致。
@@ -360,43 +381,50 @@ class SmoothUnionCorridor {
 
     /**
      * @brief 建立只读分列面表及同框组索引，不保存跨复制失效的裸指针。
+     * @param drafts 生成期间的临时多面体。
      * @param deadline 本次生成的时限。
      * @return 无返回值；建索引超时中断本次生成。
      */
     template<class Deadline>
-    void indexCells(Deadline& deadline) {
-        tree_.reserve(2 * primaryCellCount() - 1);
-        buildTree(0, primaryCellCount(), deadline);
-        const double residual = internal::smooth_union::field_inset +
-                                0.01 * (2.0 * blend_ / 3.0) / std::sqrt(static_cast<double>(cells_.size()));
-        precise_scale_ = std::min(high_coord_threshold,
-                                  residual / (32.0 * std::numeric_limits<double>::epsilon()));
-        const auto& root = tree_.front();
-        large_coords_ = root.lower.cwiseAbs().maxCoeff() > precise_scale_ ||
-                        root.upper.cwiseAbs().maxCoeff() > precise_scale_;
-        offsets_.reserve(cells_.size() + 1);
-        offsets_.push_back(0);
-        for (const auto& cell : cells_) {
+    void indexCells(const std::vector<detail::Draft>& drafts, Deadline& deadline) {
+        std::size_t count = 0;
+        for (const auto& cell : drafts) {
+            deadline.obstacle();
+            count += (cell.faceCount() - detail::box_faces + 3) / 4;
+        }
+        auto table = std::make_shared<std::vector<detail::Planes>>();
+        table->reserve(count);
+        cells_.reserve(drafts.size());
+        for (const auto& draft : drafts) {
             deadline.check();
-            if (cell.faces.size() - internal::smooth_union::box_faces > pack_limit * 4) {
-                offsets_.push_back(planes_.size());
-                continue;
-            }
-            for (std::size_t side = internal::smooth_union::box_faces; side < cell.faces.size(); ++side) {
+            auto& cell = cells_.emplace_back();
+            static_cast<Geometry&>(cell) = draft;
+            cell.planes_ = table;
+            cell.count_ = draft.faceCount();
+            cell.first_block_ = table->size();
+            for (std::size_t side = detail::box_faces; side < draft.faceCount(); ++side) {
                 deadline.obstacle();
-                const auto slot = (side - internal::smooth_union::box_faces) % 4;
+                const auto slot = (side - detail::box_faces) % 4;
                 if (slot == 0) {
-                    planes_.emplace_back();
+                    table->emplace_back();
                 }
-                auto& block = planes_.back();
-                const auto& face = cell.faces[side];
+                auto& block = table->back();
+                const auto& face = draft.face(side);
                 block.normal_x[slot] = face.normal.x();
                 block.normal_y[slot] = face.normal.y();
                 block.normal_z[slot] = face.normal.z();
                 block.bound[slot] = face.bound;
             }
-            offsets_.push_back(planes_.size());
         }
+        tree_.reserve(2 * primaryCellCount() - 1);
+        buildTree(0, primaryCellCount(), deadline);
+        const double slack = detail::field_inset + detail::residual * (2.0 * blend_ / 3.0) /
+                              std::sqrt(static_cast<double>(cells_.size()));
+        precise_scale_ = std::min(detail::high_coord_threshold,
+                                  slack / (32.0 * std::numeric_limits<double>::epsilon()));
+        const auto& root = tree_.front();
+        large_coords_ = root.lower.cwiseAbs().maxCoeff() > precise_scale_ ||
+                        root.upper.cwiseAbs().maxCoeff() > precise_scale_;
     }
 
     /**
@@ -425,9 +453,9 @@ class SmoothUnionCorridor {
                 const auto& cell = cells_[entry < first ? begin : entry];
                 Vec3 lower = cell.lower;
                 Vec3 upper = cell.upper;
-                for (std::size_t side = internal::smooth_union::box_faces; side < cell.faces.size(); ++side) {
+                for (std::size_t side = detail::box_faces; side < cell.faceCount(); ++side) {
                     deadline.obstacle();
-                    const auto& face = cell.faces[side];
+                    const auto& face = cell.face(side);
                     for (int axis = 0; axis < 3; ++axis) {
                         if (face.normal == Vec3::Unit(axis)) {
                             upper[axis] = std::min(upper[axis], face.bound);
@@ -475,13 +503,13 @@ public:
     std::size_t totalFaces() const {
         std::size_t count = 0;
         for (const auto& cell : cells_) {
-            count += cell.faces.size();
+            count += cell.faceCount();
         }
         return count;
     }
 
     /**
-     * @brief 读取并集层的窄带宽度，多单元查询的完整支撑半径为其四倍。
+     * @brief 读取并集层的窄带宽度，多单元查询的完整支撑半径为其 4.5 倍。
      * @return 带宽 r（米），空走廊为零。
      */
     double blendWidth() const {
@@ -493,7 +521,7 @@ public:
      * @return 正偏置 δ（米），不随单元数量变化。
      */
     double inset() const {
-        return internal::smooth_union::field_inset;
+        return detail::field_inset;
     }
 
     /**
@@ -516,7 +544,7 @@ public:
      * @brief 读取世界坐标认证单元，主单元在前。
      * @return 与走廊同寿命的只读列表，空走廊返回空列表。
      */
-    const std::vector<SmoothUnionCell>& cells() const {
+    const std::vector<Cell>& cells() const {
         return cells_;
     }
 
@@ -534,11 +562,15 @@ public:
      * @return 场值（米）和世界梯度；空走廊或非有限点返回正无穷和零梯度。
      */
     FieldJet query(const Vec3& point) const {
-        namespace field = internal::smooth_union;
+        namespace field = detail;
         if (empty() || !point.allFinite()) {
             return {field::infinity, Vec3::Zero()};
         }
+        if (cellCount() == 1) {
+            return repairField(0, point);
+        }
 
+        const auto& planes = *cells_.front().planes_;
         const std::size_t groups = primaryCellCount();
         const double support = field::support_ratio * blend_;
         std::array<Eigen::Array4d, pack_limit> values;
@@ -597,9 +629,9 @@ public:
             for (std::size_t index = begin - 1; index < auxiliary_ends_[group]; ++index) {
                 const auto id = index < begin ? group : index;
                 const auto& cell = cells_[id];
-                const auto first = offsets_[id];
-                const auto blocks = offsets_[id + 1] - first;
-                if (precise || cell.faces.size() - field::box_faces > pack_limit * 4) {
+                const auto first = cell.first_block_;
+                const auto blocks = (cell.count_ - field::box_faces + 3) / 4;
+                if (precise || cell.faceCount() - field::box_faces > pack_limit * 4) {
                     if (cap.value == -field::infinity) {
                         cap = field::capField(parent, point, lower, faces);
                     }
@@ -608,18 +640,15 @@ public:
                 }
                 Eigen::Array4d maxima = Eigen::Array4d::Constant(-field::infinity);
                 if (blocks > 0) {
-                    values[0] = planes_[first].distances(point);
+                    values[0] = planes[first].distances(point);
                     maxima = values[0];
-                    if (maxima.maxCoeff() - best >= support) {
-                        continue;
-                    }
                 }
                 for (std::size_t block = 1; block < blocks; ++block) {
-                    values[block] = planes_[first + block].distances(point);
+                    values[block] = planes[first + block].distances(point);
                     maxima = maxima.max(values[block]);
                 }
                 double peak = maxima.maxCoeff();
-                if (std::isnan(peak) || peak == field::infinity || peak - best >= support) {
+                if (peak - best >= support) {
                     continue;
                 }
                 if (peak - lower - cap_loss < cell.face_width && cap.value == -field::infinity) {
@@ -633,32 +662,47 @@ public:
                     continue;
                 }
                 peak = std::max(peak, cap.value);
+                std::uint64_t mask = 0;
+                for (std::size_t block = 0; block < blocks; ++block) {
+                    const std::uint64_t bits = activeMask(values[block], peak, cell.face_width);
+                    mask |= bits << (4 * block);
+                }
+                const auto unpack = [&](unsigned side) -> FieldJet {
+                    const auto& packet = planes[first + side / 4];
+                    const int slot = side % 4;
+                    return {values[side / 4][slot], {packet.normal_x[slot], packet.normal_y[slot],
+                                                      packet.normal_z[slot]}};
+                };
+                if (mask == 0) {
+                    visit(cap);
+                    continue;
+                }
+                const auto leading = unpack(std::countr_zero(mask));
+                mask &= mask - 1;
+                const bool include_cap = peak - cap.value < cell.face_width;
+                if (mask == 0) {
+                    visit(include_cap ? field::pairField(leading, cap, cell.face_width, false) : leading);
+                    continue;
+                }
+                if (!include_cap && std::has_single_bit(mask)) {
+                    visit(field::pairField(leading, unpack(std::countr_zero(mask)), cell.face_width, false));
+                    continue;
+                }
                 faces.clear();
-                if (peak - cap.value < cell.face_width) {
+                if (include_cap) {
                     faces.add(cap.value, cap.gradient);
                 }
-                for (std::size_t block = 0; block < blocks; ++block) {
-                    unsigned mask = activeMask(values[block], peak, cell.face_width);
-                    while (mask != 0) {
-                        constexpr int first_slot[] = {0, 0, 1, 0, 2, 0, 1, 0, 3, 0, 1, 0, 2, 0, 1, 0};
-                        const int slot = first_slot[mask];
-                        const auto side = field::box_faces + 4 * block + slot;
-                        faces.add(values[block][slot], cell.faces[side].normal);
-                        mask &= mask - 1;
-                    }
+                faces.add(leading.value, leading.gradient);
+                while (mask != 0) {
+                    const auto term = unpack(std::countr_zero(mask));
+                    mask &= mask - 1;
+                    faces.add(term.value, term.gradient);
                 }
-                if (faces.size() == 1) {
-                    visit({peak, faces.begin()->gradient});
-                } else if (faces.size() > 1) {
-                    visit(field::envelope(faces, peak, cell.face_width));
-                }
+                visit(field::envelope(faces, peak, cell.face_width));
             }
         }
         if (active.size() == 0) {
             return {field::infinity, Vec3::Zero()};
-        }
-        if (cellCount() == 1) {
-            return {best + 2 * blend_ / 3 + inset(), active.begin()->gradient};
         }
         return field::unionField(active, best, blend_);
     }
@@ -681,8 +725,8 @@ public:
         if (!point.allFinite()) {
             return -1;
         }
-        internal::smooth_union::Jets faces;
-        double best = internal::smooth_union::infinity;
+        detail::Jets faces;
+        double best = detail::infinity;
         int chosen = -1;
         const bool precise = large_coords_ || point.cwiseAbs().maxCoeff() > precise_scale_;
         for (std::size_t index = 0; index < cells_.size(); ++index) {
@@ -691,8 +735,8 @@ public:
             if (lower >= best) {
                 continue;
             }
-            const auto cap = internal::smooth_union::capField(cell, point, lower, faces);
-            const auto jet = internal::smooth_union::cellField(cell, point, cap, faces, precise);
+            const auto cap = detail::capField(cell, point, lower, faces);
+            const auto jet = detail::cellField(cell, point, cap, faces, precise);
             if (jet.value < best) {
                 best = jet.value;
                 chosen = static_cast<int>(index);
@@ -710,12 +754,12 @@ public:
     FieldJet repairField(int cell_index, const Vec3& point) const {
         const auto& cell = cells_.at(static_cast<std::size_t>(cell_index));
         if (!point.allFinite()) {
-            return {internal::smooth_union::infinity, Vec3::Zero()};
+            return {detail::infinity, Vec3::Zero()};
         }
         const bool precise = large_coords_ || point.cwiseAbs().maxCoeff() > precise_scale_;
-        internal::smooth_union::Jets faces;
-        const auto cap = internal::smooth_union::capField(cell, point, cell.lowerBound(point), faces);
-        auto jet = internal::smooth_union::cellField(cell, point, cap, faces, precise);
+        detail::Jets faces;
+        const auto cap = detail::capField(cell, point, cell.lowerBound(point), faces);
+        auto jet = detail::cellField(cell, point, cap, faces, precise);
         jet.value += 2 * blend_ / 3;
         jet.value += inset();
         return jet;
@@ -723,11 +767,11 @@ public:
 };
 
 /** @brief 一次完整生成的结果；失败时不发布部分走廊。 */
-struct SmoothUnionResult {
+struct Result {
     Status status = Status::InvalidInput;
     std::string message;
-    SmoothUnionCorridor corridor;
-    SmoothUnionMetrics metrics;
+    Corridor corridor;
+    Metrics metrics;
 
     /**
      * @brief 检查生成状态。
@@ -738,4 +782,4 @@ struct SmoothUnionResult {
     }
 };
 
-} // namespace SweepCorridor
+} // namespace SmoothUnion

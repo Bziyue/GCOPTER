@@ -10,7 +10,7 @@
 
 namespace {
 
-using namespace SweepCorridor;
+using namespace SmoothUnion;
 namespace mesh = gcopter::direct::smooth_mesh;
 
 /**
@@ -19,7 +19,7 @@ namespace mesh = gcopter::direct::smooth_mesh;
  * @param surface 该走廊导出的等值面。
  * @return 无返回值；网格开裂、重复或绕序错误时抛出异常。
  */
-void checkSurface(const SmoothUnionCorridor& corridor, const mesh::Marker& surface) {
+void checkSurface(const Corridor& corridor, const mesh::Marker& surface) {
     const auto& points = surface.points;
     if (surface.type != mesh::Marker::TRIANGLE_LIST || points.empty() || points.size() % 3 != 0) {
         throw std::runtime_error("expected a nonempty triangle list");
@@ -42,7 +42,7 @@ void checkSurface(const SmoothUnionCorridor& corridor, const mesh::Marker& surfa
             const Vertex second{next.x, next.y, next.z};
             vertices[corner] = Vec3(point.x, point.y, point.z);
             const double residual = std::abs(corridor.query(vertices[corner]).value);
-            if (!vertices[corner].allFinite() || !(residual < 0.08)) {
+            if (!vertices[corner].allFinite() || !(residual < 0.0006)) {
                 throw std::runtime_error("invalid zero-set vertex");
             }
             max_error = std::max(max_error, residual);
@@ -71,11 +71,11 @@ void checkSurface(const SmoothUnionCorridor& corridor, const mesh::Marker& surfa
  * @return 无返回值；任一主段缺失时抛出异常。
  */
 void thinCorridor() {
-    SmoothUnionOptions options;
+    Options options;
     options.local_range = 0.1;
     const Bounds bounds{Vec3::Constant(-5), Vec3::Constant(5)};
     const std::vector<Vec3> seed{{0, 0, 0}, {1.3, 0, 0}, {1.3, 1.4, 1.4}};
-    const auto result = SmoothUnionGenerator(options).generate(seed, ObstacleIndex({}), bounds);
+    const auto result = Generator(options).generate(seed, ObstacleMap({}), bounds);
     if (!result || result.corridor.primaryCellCount() != 2) {
         throw std::runtime_error("expected two thin segments");
     }
@@ -107,19 +107,24 @@ void thinCorridor() {
  * @return 无返回值；不同缓存的三角面不一致或精度不足时抛出异常。
  */
 void latticeModes() {
-    SmoothUnionOptions options;
+    Options options;
     options.local_range = 0.5;
     options.explore_rays = 0;
     const Bounds bounds{Vec3::Constant(-8), Vec3::Constant(8)};
     const std::vector<Vec3> seed{{-3, -3, -3}, {-3, 3, -3}, {3, 3, -3}, {3, 3, 3}};
-    const auto result = SmoothUnionGenerator(options).generate(seed, ObstacleIndex({}), bounds);
+    const auto result = Generator(options).generate(seed, ObstacleMap({}), bounds);
     if (!result) {
         throw std::runtime_error(result.message);
     }
     const auto& corridor = result.corridor;
     const auto dense = mesh::extract(corridor);
     mesh::Budget budget;
-    budget.max_samples = 12000;
+    std::vector<mesh::GridBox> boxes;
+    const auto origin = corridor.bounds().lower;
+    budget.max_samples = mesh::planGrid(corridor, origin, 0.16, budget, mesh::Clock::now(), boxes);
+    if (budget.max_samples == 0 || budget.max_samples >= 42 * 42 * 42) {
+        throw std::runtime_error("expected a sparse grid at the original resolution");
+    }
     const auto sparse = mesh::extract(corridor, budget);
     if (dense.points != sparse.points) {
         throw std::runtime_error("lattice cache changed the surface");
@@ -143,8 +148,8 @@ void latticeModes() {
 void exactCrossings() {
     const Bounds bounds{{-10, -10, -1}, {10, 10, 3}};
     const std::vector<Vec3> seed{{-2, 0, 0}, {2, 0, 0}, {2, 3, 0}};
-    const auto map = ObstacleIndex::fromOccupiedVoxels({{-1.5, -2.5, 0.5}}, 0.25);
-    const auto result = SmoothUnionGenerator().generate(seed, map, bounds);
+    const auto map = ObstacleMap::fromOccupiedVoxels({{-1.5, -2.5, 0.5}}, 0.25);
+    const auto result = Generator().generate(seed, map, bounds);
     if (!result || !result.corridor.contains({-2, -3, 0})) {
         throw std::runtime_error("uncovered corner");
     }
@@ -161,7 +166,8 @@ void exactCrossings() {
     }
     const auto sample = [&](const mesh::Grid& key) {
         const Vec3 point = origin + step * key.cast<double>();
-        return mesh::Sample{key, point, corridor.query(point).value};
+        const auto jet = corridor.query(point);
+        return mesh::Sample{key, point, jet.value, jet.gradient};
     };
     std::size_t crossings = 0;
     for (const auto& box : boxes) {
@@ -193,12 +199,12 @@ void exactCrossings() {
  * @return 无返回值；未降采样、超限返回部分网格或未超时均抛出异常。
  */
 void extractionLimits() {
-    SmoothUnionOptions options;
+    Options options;
     options.local_range = 41;
     options.explore_rays = 0;
     const Bounds bounds{Vec3::Constant(-40), Vec3::Constant(40)};
     const std::vector<Vec3> seed{{-1, 0, 0}, {1, 0, 0}, {-1, 0, 0}};
-    const auto result = SmoothUnionGenerator(options).generate(seed, ObstacleIndex({}), bounds);
+    const auto result = Generator(options).generate(seed, ObstacleMap({}), bounds);
     if (!result) {
         throw std::runtime_error(result.message);
     }
@@ -238,13 +244,13 @@ void extractionLimits() {
  * @return 无返回值；初始网格通过预检或重复框没有去重时抛出异常。
  */
 void gridOverflow() {
-    SmoothUnionOptions options;
+    Options options;
     options.explore_rays = 0;
     const std::vector<Vec3> seed{{-1, 0, 0}, {1, 0, 0}, {-1, 0, 0}};
     for (double range : {1e8, 1e12}) {
         options.local_range = range;
         const Bounds bounds{Vec3::Constant(-range), Vec3::Constant(range)};
-        const auto result = SmoothUnionGenerator(options).generate(seed, ObstacleIndex({}), bounds);
+        const auto result = Generator(options).generate(seed, ObstacleMap({}), bounds);
         if (!result) {
             throw std::runtime_error(result.message);
         }
@@ -262,11 +268,11 @@ void gridOverflow() {
 /** @brief 验证任意网格原点负索引不越界，且极窄受阻通道仍能提取非空等值面。 */
 void negativeOriginAndPinchedChannel() {
     {
-        SmoothUnionOptions options;
+        Options options;
         options.local_range = 1.0;
         options.explore_rays = 0;
-        const auto result = SmoothUnionGenerator(options).generate(
-            {{-1, 0, 0}, {1, 0, 0}}, ObstacleIndex::fromPoints({}), {{-5, -5, -5}, {5, 5, 5}});
+        const auto result = Generator(options).generate(
+            {{-1, 0, 0}, {1, 0, 0}}, ObstacleMap::fromPoints({}), {{-5, -5, -5}, {5, 5, 5}});
         if (!result) {
             throw std::runtime_error(result.message);
         }
@@ -282,11 +288,11 @@ void negativeOriginAndPinchedChannel() {
         }
     }
     {
-        SmoothUnionOptions options;
+        Options options;
         options.local_range = 0.84;
         options.explore_rays = 0;
-        const auto map = ObstacleIndex::fromPoints({{0, 0.26, 0}, {0, -0.26, 0}});
-        const auto result = SmoothUnionGenerator(options).generate(
+        const auto map = ObstacleMap::fromPoints({{0, 0.26, 0}, {0, -0.26, 0}});
+        const auto result = Generator(options).generate(
             {{-1, 0, 0}, {1, 0, 0}}, map, {{-5, -5, -5}, {5, 5, 5}});
         if (!result) {
             throw std::runtime_error(result.message);
@@ -298,6 +304,65 @@ void negativeOriginAndPinchedChannel() {
     }
 }
 
+/** @brief 即使端点斜率近似线性，也必须复核跨越多单元的插值残差。 */
+void hermiteResidual() {
+    Options options;
+    options.explore_rays = 0;
+    const auto map = ObstacleMap::fromPoints({{0, 0, 0}});
+    const Bounds world{Vec3::Constant(-10), Vec3::Constant(10)};
+    const auto result = Generator(options).generate({{-2, -2, 0}, {0.25, -2, 0}, {-2.75, 2, 0}}, map, world);
+    if (!result) {
+        throw std::runtime_error(result.message);
+    }
+    const auto sample = [&](int row, double y) {
+        const Vec3 point{-0.026, y, 0};
+        const auto jet = result.corridor.query(point);
+        return mesh::Sample{{0, row, 0}, point, jet.value, jet.gradient};
+    };
+    const auto a = sample(0, -2.052);
+    const auto b = sample(1, 1.948);
+    if ((a.value <= 0) == (b.value <= 0)) {
+        throw std::runtime_error("missing sign change");
+    }
+    const Vec3 root = a.value <= 0 ? mesh::interpolate(result.corridor, a, b)
+                                   : mesh::interpolate(result.corridor, b, a);
+    if (!(root.y() >= a.point.y() && root.y() <= b.point.y() &&
+          std::abs(result.corridor.query(root).value) < 0.0006)) {
+        throw std::runtime_error("unchecked Hermite crossing");
+    }
+}
+
+/** @brief 首段已有表面时仍须覆盖局部收窄的第二段，预算不足不能返回首段。 */
+void partialChannel() {
+    Options options;
+    options.local_range = 0.84;
+    options.local_progress = 4;
+    options.explore_rays = 0;
+    const auto map = ObstacleMap::fromPoints({{2, 0.26, 0}, {2, -0.26, 0}});
+    const Bounds world{Vec3::Constant(-10), Vec3::Constant(10)};
+    const auto result = Generator(options).generate({{-4, 0, 0}, {4, 0, 0}}, map, world);
+    if (!result || result.corridor.primaryCellCount() != 2) {
+        throw std::runtime_error("expected two main segments");
+    }
+    const auto surface = mesh::extract(result.corridor);
+    checkSurface(result.corridor, surface);
+    for (double end : {-3.0, 3.0}) {
+        if (std::none_of(surface.points.begin(), surface.points.end(), [end](const auto& point) {
+                return std::abs(point.x - end) < 0.16;
+            })) {
+            throw std::runtime_error("missing end of narrow channel");
+        }
+    }
+    mesh::Budget budget;
+    budget.max_samples = 100;
+    try {
+        mesh::extract(result.corridor, budget);
+    } catch (const std::runtime_error&) {
+        return;
+    }
+    throw std::runtime_error("partial surface returned with insufficient budget");
+}
+
 } // namespace
 
 /**
@@ -307,8 +372,8 @@ void negativeOriginAndPinchedChannel() {
 int main() {
     const Bounds bounds{{-6, -5, -3}, {6, 5, 4}};
     const std::vector<Vec3> seed{{-3, 0, 0}, {1, 0, 0.5}, {1, 2, 1.5}};
-    const auto map = ObstacleIndex::fromOccupiedVoxels({{0, 1, 0.5}, {2, 2, 1}, {-2, -1, 0}}, 0.25);
-    const auto result = SmoothUnionGenerator().generate(seed, map, bounds);
+    const auto map = ObstacleMap::fromOccupiedVoxels({{0, 1, 0.5}, {2, 2, 1}, {-2, -1, 0}}, 0.25);
+    const auto result = Generator().generate(seed, map, bounds);
     if (!result) {
         throw std::runtime_error(result.message);
     }
@@ -319,5 +384,7 @@ int main() {
     extractionLimits();
     gridOverflow();
     negativeOriginAndPinchedChannel();
+    hermiteResidual();
+    partialChannel();
     return 0;
 }
