@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>SmoothUnion · 三维走廊实验室</title>
+    <link rel="icon" href="mark.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header>
+    <div class="brand"><img src="mark.svg" alt="">SmoothUnion</div>
+    <nav aria-label="工作模式">
+        <button data-mode="compare" class="active"><i data-icon="cube"></i>走廊对比</button>
+        <button data-mode="field"><i data-icon="slice"></i>场切片</button>
+        <button data-mode="probe"><i data-icon="target"></i>探针实验</button>
+        <button data-mode="volume"><i data-icon="volume"></i>三维场</button>
+    </nav>
+    <div class="actions">
+        <button id="help" title="使用说明"><i data-icon="help"></i><span>使用说明</span></button>
+        <button id="full" aria-label="切换全屏" title="切换全屏"><i data-icon="full"></i></button>
+    </div>
+</header>
+<main>
+    <section id="stage" aria-label="WebGL 三维视图">
+        <canvas id="view"></canvas>
+        <div id="labels"><span id="start">起点</span><span id="goal">终点</span><span id="dotTitle"></span></div>
+        <div id="sceneInfo">
+            <button id="choose" aria-haspopup="listbox" aria-expanded="false"><span id="sceneName">载入场景</span><i data-icon="down"></i></button>
+            <div class="meta"><i data-icon="route"></i><span id="length"></span><b></b><i data-icon="height"></i><span id="height"></span></div>
+            <div id="choices" role="listbox" hidden></div>
+        </div>
+        <div class="tools glass">
+            <button data-view="iso" class="active"><i data-icon="cube"></i>等轴测</button>
+            <button data-view="top"><i data-icon="top"></i>俯视</button>
+            <button data-view="side"><i data-icon="side"></i>侧视</button>
+            <em></em>
+            <button data-view="reset" aria-label="复位镜头" title="复位镜头 (R)"><i data-icon="reset"></i></button>
+        </div>
+        <div id="zoom" class="glass">
+            <button id="zoomIn" aria-label="放大"><i data-icon="plus"></i></button>
+            <button id="zoomOut" aria-label="缩小"><i data-icon="minus"></i></button>
+        </div>
+        <canvas id="axis" width="200" height="200"></canvas>
+        <div id="ruler"><span></span><b></b></div>
+        <div id="key" class="glass"></div>
+        <div id="progress" role="status" hidden>正在载入</div>
+        <div id="fault" hidden role="alert"></div>
+    </section>
+    <aside>
+        <div id="scroll">
+            <section id="compare" class="panel">
+                <h2><i data-icon="chart"></i>走廊指标<span id="audit"></span></h2>
+                <table>
+                    <thead><tr><th>算法</th><th>生成 ms</th><th>体积 m³</th><th title="参考走廊中被 W 覆盖的体积比例">W 覆盖率</th></tr></thead>
+                    <tbody id="metrics"></tbody>
+                </table>
+                <div id="warning" hidden></div>
+                <div id="extra"></div>
+            </section>
+            <section id="slice" class="panel" hidden>
+                <h2><i data-icon="slice"></i>解析场切片<span id="sampling"></span></h2>
+                <div class="seg" id="palette"><button class="active" data-palette="phi">有向场 Φ</button><button data-palette="norm">梯度幅值 ‖∇Φ‖</button></div>
+                <div class="axisMode">切片法向<div class="seg"><button data-axis="0">X</button><button data-axis="1">Y</button><button data-axis="2" class="active">Z</button></div></div>
+                <div class="coord" id="sliceCtrl"><label for="heightRange">Z</label><input id="heightRange" type="range" step="0.01"><input type="number" step="0.01" aria-label="切片位置" id="heightNum"><span>m</span></div>
+                <div id="legend"><div></div><span></span></div>
+                <p class="hint">拖动平面边缘的圆柄移动切片，单击平面放置探针。深色等值线表示 Φ = 0。</p>
+            </section>
+            <section id="volume" class="panel" hidden>
+                <h2><i data-icon="volume"></i>三维解析场<span id="sampleCount" role="status"></span></h2>
+                <div class="volumeRow"><span>采样密度</span><div class="seg" role="group" aria-label="采样密度">
+                    <button data-density="minimal">极简</button><button data-density="sparse">稀疏</button><button data-density="standard">标准</button>
+                </div></div>
+                <div class="volumeRow"><span>箭头方向</span><div class="seg" role="group" aria-label="箭头方向">
+                    <button data-direction="out">外向 ∇Φ</button><button data-direction="in">优化拉回 −∇Φ</button>
+                </div></div>
+                <div class="regionLabel">采样区域<span id="interval"></span></div>
+                <div class="seg" role="group" aria-label="采样区域">
+                    <button data-region="band">边界带</button><button data-region="outside">走廊外</button><button data-region="inside">走廊内</button><button data-region="all">全部</button>
+                </div>
+                <div class="scales">
+                    <div><strong>位置场 Φ · m</strong><div class="bar signed"></div><div><span>−1.2</span><span>0</span><span>+2.5</span></div></div>
+                    <div><strong>梯度幅值 ‖∇Φ‖₂</strong><div class="bar magnitude"></div><div><span>0</span><span>0.5</span><span>1</span></div></div>
+                </div>
+                <p class="hint" id="volumeHint">单击微球查看该点的场值与三维梯度。</p>
+            </section>
+            <section id="probe" class="panel" hidden>
+                <h2><i data-icon="target"></i>实时探针<span id="inside"></span></h2>
+                <div id="coords"></div>
+                <div class="readings">
+                    <div><span>Φ (m)</span><strong id="phi"></strong><span>‖∇Φ‖₂</span><strong id="norm"></strong></div>
+                    <div><span>∇Φ</span><strong id="vector"></strong></div>
+                    <div><span>见证单元</span><strong id="witness"></strong><span>恢复场 Hᵢ (m)</span><strong id="repair"></strong></div>
+                </div>
+                <div class="pair"><button id="outside"><i data-icon="locate"></i>走廊外点</button><button id="saddle"><i data-icon="saddle"></i>外部鞍点</button></div>
+                <div class="focusBar"><label for="auto"><input id="auto" type="checkbox" checked>拉回时自动聚焦</label><button id="focus"><i data-icon="locate"></i>定位探针</button></div>
+                <button id="pull" class="primary"><i data-icon="play"></i><span>模拟梯度拉回</span></button>
+                <div id="message" role="status"></div>
+            </section>
+            <section id="layers" class="panel">
+                <h2><i data-icon="layers"></i>图层控制<button id="restore"><i data-icon="reset"></i>重置</button></h2>
+                <div id="switches"></div>
+            </section>
+        </div>
+        <footer><span><b></b>本地解析计算</span><code>300844a</code></footer>
+    </aside>
+</main>
+<dialog id="manual">
+    <h2>使用说明 <button id="close" aria-label="关闭"><i data-icon="close"></i></button></h2>
+    <p>左键旋转，右键平移，滚轮缩放。触屏支持单指旋转和双指缩放平移。按 R 复位。单击左上角地图名切换场景。</p>
+    <h3>走廊对比</h3>
+    <p>指标来自相同种子、0.25 m 实心体素和 0.252 m 认证净空下的离线 C++ 评测。体积按 QMC 估算，覆盖率以 H3 或 FIRI 为分母。双审仅指 W 的库审计与独立体素八角点审计。FIRI 端点失败时保留诊断几何。</p>
+    <h3>场切片</h3>
+    <p>切换法向后，拖动滑块或圆柄。Φ 是以米为单位的隐式场，负值在内，数值不等于欧氏距离。颜色和箭头使用三维梯度，‖∇Φ‖₂ ≤ 1。显示网格经过简化，查询使用完整双精度模型。</p>
+    <h3>三维场</h3>
+    <p>青色微球在走廊内，浅青接近零面，橙红在外。蓝色箭头越长、越深，三维梯度幅值越大。可切换为负梯度查看优化拉回方向。区域同时筛选微球和箭头，全部采样限制在 Φ ≤ 2.5 m。单击微球可在球心放置探针。</p>
+    <h3>探针实验</h3>
+    <p>点击切片或可见走廊定位。使用“定位探针”观察局部，用复位镜头回到全景。也可在探针页修改三轴坐标。选择外部鞍点并模拟拉回，梯度停滞后会固定见证单元，沿凸恢复场下降。轨迹只演示场优化，走廊外的路径不保证避障。</p>
+</dialog>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

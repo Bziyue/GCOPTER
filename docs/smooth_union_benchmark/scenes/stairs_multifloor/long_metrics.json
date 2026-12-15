@@ -1,0 +1,495 @@
+{
+  "scene": "stairs_multifloor",
+  "category": "高差起伏",
+  "distance": "long",
+  "commit": "300844ab5a9db7b59ee7ca6a5cab66588a2d178b",
+  "filename_png": "long_comparison.png",
+  "pcd": {
+    "points": 746969,
+    "min": [
+      -19.0,
+      -8.0,
+      -0.14329999685287476
+    ],
+    "max": [
+      19.0,
+      8.0,
+      15.0
+    ],
+    "quantiles_01_50_99": [
+      [
+        -19.0,
+        -8.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.8999999761581421,
+        6.800000190734863
+      ],
+      [
+        19.0,
+        8.0,
+        15.0
+      ]
+    ],
+    "sha256": "6d5e0e7942be5cf2ed5bc51d68369f7d0e3aa333e4ae95817b9d0a2d8bb1521b",
+    "encoding": "binary"
+  },
+  "world_min_xyz_m": [
+    -19.25,
+    -8.25,
+    -0.25
+  ],
+  "world_max_xyz_m": [
+    19.25,
+    8.25,
+    15.25
+  ],
+  "voxel_count": 109180,
+  "voxel_size_m": 0.25,
+  "voxel_origin_m": [
+    -19.25,
+    -8.25,
+    -0.25
+  ],
+  "robot_radius_m": 0.2,
+  "safety_margin_m": 0.05,
+  "certificate_margin_m": 0.002,
+  "progress_m": 7,
+  "range_m": 3,
+  "generation_budget_ms": 1000,
+  "h3_max_radius_m": 8.090355214975,
+  "h3_max_offset_m": 16.17971042995,
+  "length_m": 113.97613591330288,
+  "z_min_m": 1.625,
+  "z_max_m": 11.625,
+  "delta_z_m": 10.0,
+  "ascent_m": 10.0,
+  "descent_m": 10.0,
+  "seed_nodes": 18,
+  "seed_xyz_m": [
+    [
+      -13.625,
+      -2.875,
+      1.625
+    ],
+    [
+      -13.625,
+      5.375,
+      4.125
+    ],
+    [
+      -10.375,
+      5.375,
+      4.125
+    ],
+    [
+      -10.375,
+      -2.875,
+      6.625
+    ],
+    [
+      -13.625,
+      -2.875,
+      6.625
+    ],
+    [
+      -13.625,
+      5.375,
+      9.125
+    ],
+    [
+      -10.375,
+      5.375,
+      9.125
+    ],
+    [
+      -10.375,
+      -2.875,
+      11.625
+    ],
+    [
+      -9.125,
+      -4.875,
+      11.625
+    ],
+    [
+      8.875,
+      -4.875,
+      11.625
+    ],
+    [
+      13.625,
+      -2.875,
+      11.625
+    ],
+    [
+      13.625,
+      5.375,
+      9.125
+    ],
+    [
+      10.375,
+      5.375,
+      9.125
+    ],
+    [
+      10.375,
+      -2.875,
+      6.625
+    ],
+    [
+      13.625,
+      -2.875,
+      6.625
+    ],
+    [
+      13.625,
+      5.375,
+      4.125
+    ],
+    [
+      10.375,
+      5.375,
+      4.125
+    ],
+    [
+      10.375,
+      -2.875,
+      1.625
+    ]
+  ],
+  "requested_waypoints_m": [
+    [
+      -13.6,
+      -2.8,
+      1.65
+    ],
+    [
+      -13.6,
+      5.4,
+      4.15
+    ],
+    [
+      -10.4,
+      5.4,
+      4.15
+    ],
+    [
+      -10.4,
+      -2.8,
+      6.65
+    ],
+    [
+      -13.6,
+      -2.8,
+      6.65
+    ],
+    [
+      -13.6,
+      5.4,
+      9.15
+    ],
+    [
+      -10.4,
+      5.4,
+      9.15
+    ],
+    [
+      -10.4,
+      -2.8,
+      11.65
+    ],
+    [
+      -9.0,
+      -4.8,
+      11.7
+    ],
+    [
+      9.0,
+      -4.8,
+      11.7
+    ],
+    [
+      13.6,
+      -2.8,
+      11.65
+    ],
+    [
+      13.6,
+      5.4,
+      9.15
+    ],
+    [
+      10.4,
+      5.4,
+      9.15
+    ],
+    [
+      10.4,
+      -2.8,
+      6.65
+    ],
+    [
+      13.6,
+      -2.8,
+      6.65
+    ],
+    [
+      13.6,
+      5.4,
+      4.15
+    ],
+    [
+      10.4,
+      5.4,
+      4.15
+    ],
+    [
+      10.4,
+      -2.8,
+      1.65
+    ]
+  ],
+  "astar_grid_nodes": 442,
+  "astar_min_squared_center_steps": 13,
+  "astar_search_and_simplification_ms": 8.33122,
+  "seed_segment_clearance_check": true,
+  "w_map_build_ms": 1.242994,
+  "w_status": "SUCCESS",
+  "w_all_statuses": [
+    "SUCCESS",
+    "SUCCESS",
+    "SUCCESS",
+    "SUCCESS"
+  ],
+  "w_warm_ms": 8.419236,
+  "w_runs_ms": [
+    8.034685,
+    8.004044,
+    8.002475
+  ],
+  "w_ms": 8.004044,
+  "h3_status": "SUCCESS",
+  "h3_all_statuses": [
+    "SUCCESS",
+    "SUCCESS",
+    "SUCCESS",
+    "SUCCESS"
+  ],
+  "h3_warm_ms": 44.446625,
+  "h3_runs_ms": [
+    43.792594,
+    44.404446,
+    43.777354
+  ],
+  "h3_ms": 43.792594,
+  "firi_status": "SUCCESS",
+  "firi_all_statuses": [
+    "SUCCESS",
+    "SUCCESS",
+    "SUCCESS",
+    "SUCCESS"
+  ],
+  "firi_warm_ms": 21.068114,
+  "firi_runs_ms": [
+    20.891084,
+    21.101994,
+    21.176755
+  ],
+  "firi_ms": 21.101994,
+  "firi_start_violation_m": 0.0,
+  "firi_end_violation_m": 0.0,
+  "firi_seed_outside_m": 0.11764923240864812,
+  "firi_seed_outside_piece_count": 2,
+  "w_primary_cells": 27,
+  "w_cells": 87,
+  "w_faces": 1063,
+  "w_blend_m": 0.09,
+  "w_audit": true,
+  "w_corner_audit": true,
+  "w_voxel_pairs_checked": 1054847,
+  "w_corner_witness_min_m": 0.252000099999999,
+  "w_seed_vertices_and_guide_core": true,
+  "w_query_operator_new": 0,
+  "w_query_inside_ns": 371.95315664348,
+  "w_query_inside_batch_ns": [
+    388.638989169675,
+    373.355023333627,
+    370.926565114027,
+    369.668310293211,
+    386.801355991899,
+    374.402042792991,
+    371.95315664348,
+    370.12793871621,
+    371.57286255173
+  ],
+  "w_query_inside_samples": 11357,
+  "w_query_inside_operator_new": 0,
+  "w_query_boundary_ns": 357.735677083333,
+  "w_query_boundary_batch_ns": [
+    396.498697916667,
+    376.427083333333,
+    366.660807291667,
+    360.14453125,
+    357.735677083333,
+    353.047526041667,
+    350.997395833333,
+    349.467447916667,
+    348.138671875
+  ],
+  "w_query_boundary_samples": 1536,
+  "w_query_boundary_operator_new": 0,
+  "w_query_outside_ns": 429.754724487766,
+  "w_query_outside_batch_ns": [
+    448.380147205092,
+    436.233737815795,
+    433.227968967575,
+    434.244280883231,
+    429.613487169286,
+    428.934951263179,
+    427.958424507659,
+    429.754724487766,
+    428.165108414561
+  ],
+  "w_query_outside_samples": 5027,
+  "w_query_outside_operator_new": 0,
+  "w_fd_max_relative_error": 3.74098942575894e-11,
+  "w_fd_samples": 1024,
+  "w_curvature_samples": 1536,
+  "w_k50_m_inv": 0.138552341498927,
+  "w_k95_m_inv": 4.03551470353093,
+  "w_k99_m_inv": 5.57278667836255,
+  "w_curved_k50_m_inv": 0.244408564244327,
+  "w_curved_k95_m_inv": 4.54732686852279,
+  "w_curved_count": 1210,
+  "w_zero_residual_max_m": 3.96559041222986e-13,
+  "w_mesh_status": "SUCCESS",
+  "w_mesh_ms": 62.671801,
+  "w_mesh_runs_ms": [
+    62.15162,
+    62.671801,
+    64.507457
+  ],
+  "w_mesh_triangles": 287744,
+  "w_mesh_vertex_max_m": 0.00059996630062972,
+  "h3_pieces": 286,
+  "firi_polyhedra": 19,
+  "qmc_samples": 524288,
+  "qmc_bins_m3": 7288,
+  "qmc_hits_w_core_h3_firi_wh3_wfiri": [
+    [
+      21922,
+      19780,
+      10881,
+      12906,
+      10871,
+      12890
+    ],
+    [
+      21858,
+      19744,
+      10871,
+      12900,
+      10860,
+      12881
+    ],
+    [
+      21854,
+      19720,
+      10873,
+      12892,
+      10858,
+      12875
+    ],
+    [
+      21848,
+      19729,
+      10874,
+      12913,
+      10862,
+      12900
+    ],
+    [
+      21828,
+      19695,
+      10834,
+      12887,
+      10824,
+      12874
+    ],
+    [
+      21783,
+      19668,
+      10878,
+      12917,
+      10871,
+      12901
+    ],
+    [
+      21820,
+      19703,
+      10879,
+      12887,
+      10868,
+      12870
+    ],
+    [
+      21895,
+      19764,
+      10844,
+      12890,
+      10835,
+      12873
+    ]
+  ],
+  "h3_unresolved": 0,
+  "w_volume_m3": 2429.9635009765625,
+  "w_volume_se_m3": 1.704626991412623,
+  "w_core_m3": 2193.5811309814453,
+  "w_core_se_m3": 1.4545020611610686,
+  "h3_volume_m3": 1208.4483947753906,
+  "h3_volume_se_m3": 0.6937657513381429,
+  "firi_raw_volume_m3": 1434.4468994140625,
+  "firi_raw_volume_se_m3": 0.467103253344661,
+  "w_intersection_h3_m3": 1207.266830444336,
+  "w_intersection_h3_se_m3": 0.6834028278832867,
+  "w_intersection_firi_raw_m3": 1432.6676025390625,
+  "w_intersection_firi_raw_se_m3": 0.4883669859683241,
+  "w_covers_h3_pct": 99.90222467619114,
+  "w_covers_h3_se_pp": 0.007554180866055683,
+  "w_covers_firi_raw_pct": 99.87595937669587,
+  "w_covers_firi_raw_se_pp": 0.005681682639809637,
+  "w_covers_firi_pct": 99.87595937669587,
+  "pcd_points": 746969,
+  "seed_world_min_m": 1.875,
+  "seed_obstacle_lower_bound_m": 0.5334936490538903,
+  "seed_segment_voxel_pairs": 1856060,
+  "png": {
+    "width": 1920,
+    "height": 1280,
+    "nonempty_pct": 50.142059948979586,
+    "colorful_pct": 19.6702806122449,
+    "sha256": "647dbf6a191a47cf37b6803c8dfd968511d0f2c21238af27abca55080839651f",
+    "horizontal_axis_azimuth_deg": -25.0,
+    "elevation_deg": 22.0
+  },
+  "png_nonempty_pct": 50.142059948979586,
+  "png_colorful_pct": 19.6702806122449,
+  "png_path": "scenes/stairs_multifloor/long_comparison.png",
+  "w_mesh_step_m": 0.2688275148,
+  "w_mesh_final_cache": "dense",
+  "w_mesh_sparse_attempt": false,
+  "w_mesh_crossing_retries": 0,
+  "w_mesh_attempts": [
+    {
+      "step_m": 0.2688275148,
+      "grid_sample_upper_bound": 1739162,
+      "cache": "dense"
+    }
+  ],
+  "w_query_calls_measured": 161280,
+  "metrics_path": "scenes/stairs_multifloor/long_metrics.json",
+  "pcd_path": "pcds/stairs_multifloor.pcd"
+}

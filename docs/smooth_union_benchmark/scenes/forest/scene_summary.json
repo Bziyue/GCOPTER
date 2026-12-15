@@ -1,0 +1,1350 @@
+{
+  "scene": "forest",
+  "category": "经典",
+  "description": "树干与树冠形成不同高度的自由空间。长线先从林下升入树冠，再降低高度。保留地表与林冠全部规划体素。",
+  "methods": {
+    "commit": "300844ab5a9db7b59ee7ca6a5cab66588a2d178b",
+    "cpu": "AMD Ryzen 7 9700X",
+    "compiler": "GCC 15.2 -O3 -DNDEBUG C++20",
+    "limit_as_bytes": 8589934592,
+    "planner": "26-neighbor 3D A* with clearance cost, waypoint legs, line-of-sight simplification",
+    "map": "0.25 m occupied cubes; FIRI uses enclosing spheres; empty map radius parameter sqrt(3)/8",
+    "timing": "one warmup, median of three runs for generation and mesh; query median of nine batch means in ns",
+    "volume": "union of 1m bins; 8 independent digital shifts of 65536 Sobol4 samples per case; mt19937_64 seed 300844",
+    "qmc_hit_columns": [
+      "w",
+      "w_core",
+      "h3",
+      "firi_raw",
+      "w_and_h3",
+      "w_and_firi_raw"
+    ],
+    "coverage": "100 * intersection volume / reference volume; firi_raw includes endpoint failures; w_covers_firi_pct null for failed cases",
+    "core": "Closest seed polyline projection is neither the first nor last endpoint",
+    "curvature": "max absolute principal curvature in 1/m; tangent differences of normalized gradients (1e-4 m), 48 stations x 32 directions, no area weighting",
+    "gradient": "independent long double central difference, step 2e-7 m, relative to max(norm(numeric), norm(analytic), 1e-7)",
+    "render": "orthographic per-fragment depth sorting; points/lines separate; 2x linear supersampling; png nonempty_pct uses y=[125,1105) and max RGB difference from (245,248,252)>12",
+    "timing_units": "ms except query ns",
+    "world_units": "m",
+    "summary_grouping": "per-case medians and linear interpolated P95; times include failed attempts; valid FIRI coverage ignores nulls"
+  },
+  "aggregate": {
+    "n": 3,
+    "w_success": 3,
+    "h3_success": 3,
+    "firi_success": 1,
+    "w_mesh_success": 3,
+    "w_audit_total": 3,
+    "w_corner_audit_total": 3,
+    "seed_segment_clearance_check_total": 3,
+    "w_voxel_pairs_checked_total": 3478886,
+    "w_query_operator_new_total": 0,
+    "seed_segment_voxel_pairs_total": 13360480,
+    "firi_success_seed_gaps": 1,
+    "length_m": {
+      "median": 33.616229026249314,
+      "mean": 39.24467672998171,
+      "p95": 67.72901790929247,
+      "min": 12.598473378509663,
+      "max": 71.51932778518615,
+      "n": 3
+    },
+    "delta_z_m": {
+      "median": 3.5,
+      "mean": 3.25,
+      "p95": 4.4,
+      "min": 1.75,
+      "max": 4.5,
+      "n": 3
+    },
+    "w_ms": {
+      "median": 2.716058,
+      "mean": 3.512216666666666,
+      "p95": 6.153410899999999,
+      "min": 1.285253,
+      "max": 6.535339,
+      "n": 3
+    },
+    "h3_ms": {
+      "median": 17.162903,
+      "mean": 20.235328666666664,
+      "p95": 35.3446139,
+      "min": 6.178279,
+      "max": 37.364804,
+      "n": 3
+    },
+    "firi_ms": {
+      "median": 13.704291,
+      "mean": 18.57457966666667,
+      "p95": 32.8895595,
+      "min": 6.998192,
+      "max": 35.021256,
+      "n": 3
+    },
+    "w_query_inside_ns": {
+      "median": 408.557495484648,
+      "mean": 440.566724580035,
+      "p95": 536.0528736713222,
+      "min": 362.923651452282,
+      "max": 550.219026803175,
+      "n": 3
+    },
+    "w_query_boundary_ns": {
+      "median": 365.782552083333,
+      "mean": 397.9657118055554,
+      "p95": 503.19661458333326,
+      "min": 309.649739583333,
+      "max": 518.46484375,
+      "n": 3
+    },
+    "w_query_outside_ns": {
+      "median": 415.581260056938,
+      "mean": 448.7926336329383,
+      "p95": 568.5530031348056,
+      "min": 345.246777365086,
+      "max": 585.549863476791,
+      "n": 3
+    },
+    "w_k50_m_inv": {
+      "median": 0.576218277772013,
+      "mean": 0.5647282304676966,
+      "p95": 0.5883990376629602,
+      "min": 0.528213958202456,
+      "max": 0.589752455428621,
+      "n": 3
+    },
+    "w_k95_m_inv": {
+      "median": 5.67612792847536,
+      "mean": 5.687583944133057,
+      "p95": 5.736605641493856,
+      "min": 5.64329851653901,
+      "max": 5.7433253873848,
+      "n": 3
+    },
+    "w_k99_m_inv": {
+      "median": 11.3659220417374,
+      "mean": 11.1386761008414,
+      "p95": 11.40513651820873,
+      "min": 10.6406125785257,
+      "max": 11.4094936822611,
+      "n": 3
+    },
+    "w_curved_k50_m_inv": {
+      "median": 0.652405597842136,
+      "mean": 0.6662795457374103,
+      "p95": 0.6923410848769315,
+      "min": 0.649654678155964,
+      "max": 0.696778361214131,
+      "n": 3
+    },
+    "w_curved_k95_m_inv": {
+      "median": 5.80942176336842,
+      "mean": 5.8277183125583,
+      "p95": 5.866654145361386,
+      "min": 5.80071987539032,
+      "max": 5.87301329891616,
+      "n": 3
+    },
+    "w_volume_m3": {
+      "median": 405.95240020751953,
+      "mean": 552.1812521616617,
+      "p95": 1013.4368974685668,
+      "min": 169.65618133544922,
+      "max": 1080.9351749420166,
+      "n": 3
+    },
+    "w_core_m3": {
+      "median": 395.1029739379883,
+      "mean": 534.2034740447998,
+      "p95": 975.1305566787719,
+      "min": 167.92938232421875,
+      "max": 1039.5780658721924,
+      "n": 3
+    },
+    "h3_volume_m3": {
+      "median": 218.13536071777344,
+      "mean": 271.5283737182617,
+      "p95": 499.89294624328613,
+      "min": 65.25041580200195,
+      "max": 531.1993446350098,
+      "n": 3
+    },
+    "firi_raw_volume_m3": {
+      "median": 211.39087677001953,
+      "mean": 245.08662923177084,
+      "p95": 430.5744674682617,
+      "min": 68.94081115722656,
+      "max": 454.9281997680664,
+      "n": 3
+    },
+    "w_covers_h3_pct": {
+      "median": 97.39950466755573,
+      "mean": 97.29817817629835,
+      "p95": 97.98125469320858,
+      "min": 96.44913627639156,
+      "max": 98.04589358494779,
+      "n": 3
+    },
+    "w_covers_firi_pct": {
+      "median": 95.46566810025212,
+      "mean": 95.46566810025212,
+      "p95": 95.46566810025212,
+      "min": 95.46566810025212,
+      "max": 95.46566810025212,
+      "n": 1
+    },
+    "w_covers_firi_raw_pct": {
+      "median": 94.52018600718664,
+      "mean": 92.74663023531059,
+      "p95": 95.37111989094556,
+      "min": 88.254036598493,
+      "max": 95.46566810025212,
+      "n": 3
+    },
+    "w_mesh_ms": {
+      "median": 397.254233,
+      "mean": 281.22100566666666,
+      "p95": 416.35360549999996,
+      "min": 27.933026,
+      "max": 418.475758,
+      "n": 3
+    },
+    "w_mesh_triangles": {
+      "median": 211188,
+      "mean": 198270.66666666666,
+      "p95": 270652.8,
+      "min": 106364,
+      "max": 277260,
+      "n": 3
+    },
+    "w_fd_max_relative_error": {
+      "median": 5.75937689489619e-12,
+      "mean": 7.07340315436035e-12,
+      "p95": 9.741264890038808e-12,
+      "min": 5.27713567868576e-12,
+      "max": 1.01836968894991e-11,
+      "n": 3
+    },
+    "seed_obstacle_lower_bound_m": {
+      "median": 0.5276227172775679,
+      "mean": 0.5143854124620176,
+      "p95": 0.5299598343949123,
+      "min": 0.4853140060338675,
+      "max": 0.5302195140746173,
+      "n": 3
+    },
+    "w_mesh_vertex_max_m": {
+      "median": 0.000599748715091601,
+      "mean": 0.000599802979981402,
+      "p95": 0.0005999532769774304,
+      "min": 0.000599684218776749,
+      "max": 0.000599976006075856,
+      "n": 3
+    },
+    "png_nonempty_pct": {
+      "median": 51.6139987244898,
+      "mean": 53.6202522675737,
+      "p95": 66.15720663265306,
+      "min": 41.47363945578231,
+      "max": 67.77311862244898,
+      "n": 3
+    }
+  },
+  "cases": [
+    {
+      "scene": "forest",
+      "category": "经典",
+      "distance": "short",
+      "commit": "300844ab5a9db7b59ee7ca6a5cab66588a2d178b",
+      "filename_png": "short_comparison.png",
+      "pcd": {
+        "points": 5228172,
+        "min": [
+          -32.78205871582031,
+          -32.36088943481445,
+          -0.0503045879304409
+        ],
+        "max": [
+          28.1163330078125,
+          29.202341079711914,
+          14.313465118408203
+        ],
+        "quantiles_01_50_99": [
+          [
+            -30.253081531524657,
+            -29.947205753326415,
+            0.0
+          ],
+          [
+            -2.9873814582824707,
+            -2.750300884246826,
+            5.947155952453613
+          ],
+          [
+            25.918079376220703,
+            26.639615764617922,
+            12.664115505218506
+          ]
+        ],
+        "sha256": "1ae3832a7e6c8dfdb71ac29667b38ec7af9b2b1df811fe10846c890b4857d5e9",
+        "encoding": "binary_compressed"
+      },
+      "world_min_xyz_m": [
+        -33.0,
+        -33.0,
+        -0.25
+      ],
+      "world_max_xyz_m": [
+        29.0,
+        30.0,
+        15.0
+      ],
+      "voxel_count": 668024,
+      "voxel_size_m": 0.25,
+      "voxel_origin_m": [
+        -33.0,
+        -33.0,
+        -0.25
+      ],
+      "robot_radius_m": 0.2,
+      "safety_margin_m": 0.05,
+      "certificate_margin_m": 0.002,
+      "progress_m": 7,
+      "range_m": 3,
+      "generation_budget_ms": 1000,
+      "h3_max_radius_m": 7.31530326483665,
+      "h3_max_offset_m": 14.6296065296733,
+      "length_m": 12.598473378509663,
+      "z_min_m": 1.375,
+      "z_max_m": 3.125,
+      "delta_z_m": 1.75,
+      "ascent_m": 1.75,
+      "descent_m": -0.0,
+      "seed_nodes": 5,
+      "seed_xyz_m": [
+        [
+          -12.875,
+          -9.375,
+          1.375
+        ],
+        [
+          -7.375,
+          -8.125,
+          1.375
+        ],
+        [
+          -3.375,
+          -4.625,
+          1.875
+        ],
+        [
+          -3.125,
+          -4.375,
+          2.875
+        ],
+        [
+          -3.125,
+          -4.875,
+          3.125
+        ]
+      ],
+      "requested_waypoints_m": [
+        [
+          -13.0,
+          -10.0,
+          1.4
+        ],
+        [
+          -3.0,
+          -5.0,
+          4.0
+        ]
+      ],
+      "astar_grid_nodes": 45,
+      "astar_min_squared_center_steps": 13,
+      "astar_search_and_simplification_ms": 8.72168,
+      "seed_segment_clearance_check": true,
+      "w_map_build_ms": 12.003997,
+      "w_status": "SUCCESS",
+      "w_all_statuses": [
+        "SUCCESS",
+        "SUCCESS",
+        "SUCCESS",
+        "SUCCESS"
+      ],
+      "w_warm_ms": 1.416175,
+      "w_runs_ms": [
+        1.312584,
+        1.281714,
+        1.285253
+      ],
+      "w_ms": 1.285253,
+      "h3_status": "SUCCESS",
+      "h3_all_statuses": [
+        "SUCCESS",
+        "SUCCESS",
+        "SUCCESS",
+        "SUCCESS"
+      ],
+      "h3_warm_ms": 6.849151,
+      "h3_runs_ms": [
+        6.315849,
+        6.178279,
+        6.138229
+      ],
+      "h3_ms": 6.178279,
+      "firi_status": "ENDPOINT_OUTSIDE",
+      "firi_all_statuses": [
+        "ENDPOINT_OUTSIDE",
+        "ENDPOINT_OUTSIDE",
+        "ENDPOINT_OUTSIDE",
+        "ENDPOINT_OUTSIDE"
+      ],
+      "firi_warm_ms": 7.173832,
+      "firi_runs_ms": [
+        6.998192,
+        7.106101,
+        6.950151
+      ],
+      "firi_ms": 6.998192,
+      "firi_start_violation_m": 0.06612180681069013,
+      "firi_end_violation_m": 0.0,
+      "firi_seed_outside_m": 0.9485027796841059,
+      "firi_seed_outside_piece_count": 4,
+      "w_primary_cells": 4,
+      "w_cells": 21,
+      "w_faces": 305,
+      "w_blend_m": 0.09,
+      "w_audit": true,
+      "w_corner_audit": true,
+      "w_voxel_pairs_checked": 370418,
+      "w_corner_witness_min_m": 0.252000099999999,
+      "w_seed_vertices_and_guide_core": true,
+      "w_query_operator_new": 0,
+      "w_query_inside_ns": 362.923651452282,
+      "w_query_inside_batch_ns": [
+        386.40235131397,
+        366.73969571231,
+        362.923651452282,
+        362.699585062241,
+        367.58755186722,
+        364.836514522822,
+        361.813139695712,
+        360.478146611342,
+        359.570954356846
+      ],
+      "w_query_inside_samples": 7230,
+      "w_query_inside_operator_new": 0,
+      "w_query_boundary_ns": 309.649739583333,
+      "w_query_boundary_batch_ns": [
+        346.563802083333,
+        337.389973958333,
+        319.708333333333,
+        314.792317708333,
+        309.649739583333,
+        309.434244791667,
+        305.098307291667,
+        305.639322916667,
+        301.400390625
+      ],
+      "w_query_boundary_samples": 1536,
+      "w_query_boundary_operator_new": 0,
+      "w_query_outside_ns": 345.246777365086,
+      "w_query_outside_batch_ns": [
+        356.201769718156,
+        348.934782608696,
+        346.912824994538,
+        345.246777365086,
+        345.026327288617,
+        344.661240987546,
+        344.90485033865,
+        344.222197946253,
+        345.44024470177
+      ],
+      "w_query_outside_samples": 9154,
+      "w_query_outside_operator_new": 0,
+      "w_fd_max_relative_error": 5.27713567868576e-12,
+      "w_fd_samples": 1024,
+      "w_curvature_samples": 1536,
+      "w_k50_m_inv": 0.589752455428621,
+      "w_k95_m_inv": 5.7433253873848,
+      "w_k99_m_inv": 10.6406125785257,
+      "w_curved_k50_m_inv": 0.696778361214131,
+      "w_curved_k95_m_inv": 5.87301329891616,
+      "w_curved_count": 1442,
+      "w_zero_residual_max_m": 8.00349630298637e-13,
+      "w_mesh_status": "SUCCESS",
+      "w_mesh_ms": 27.933026,
+      "w_mesh_runs_ms": [
+        28.188005,
+        27.865055,
+        27.933026
+      ],
+      "w_mesh_triangles": 106364,
+      "w_mesh_vertex_max_m": 0.000599684218776749,
+      "h3_pieces": 32,
+      "firi_polyhedra": 3,
+      "qmc_samples": 524288,
+      "qmc_bins_m3": 1910,
+      "qmc_hits_w_core_h3_firi_wh3_wfiri": [
+        [
+          5829,
+          5774,
+          2221,
+          2365,
+          2175,
+          2234
+        ],
+        [
+          5838,
+          5781,
+          2266,
+          2378,
+          2218,
+          2227
+        ],
+        [
+          5868,
+          5806,
+          2232,
+          2374,
+          2196,
+          2241
+        ],
+        [
+          5788,
+          5731,
+          2235,
+          2358,
+          2189,
+          2235
+        ],
+        [
+          5793,
+          5730,
+          2228,
+          2351,
+          2187,
+          2219
+        ],
+        [
+          5823,
+          5767,
+          2237,
+          2342,
+          2199,
+          2232
+        ],
+        [
+          5823,
+          5759,
+          2250,
+          2381,
+          2206,
+          2267
+        ],
+        [
+          5808,
+          5748,
+          2242,
+          2375,
+          2191,
+          2232
+        ]
+      ],
+      "h3_unresolved": 0,
+      "w_volume_m3": 169.65618133544922,
+      "w_volume_se_m3": 0.26447250552618695,
+      "w_core_m3": 167.92938232421875,
+      "w_core_se_m3": 0.2657454937632091,
+      "h3_volume_m3": 65.25041580200195,
+      "h3_volume_se_m3": 0.14430285427797798,
+      "firi_raw_volume_m3": 68.94081115722656,
+      "firi_raw_volume_se_m3": 0.14457194768366158,
+      "w_intersection_h3_m3": 63.9753532409668,
+      "w_intersection_h3_se_m3": 0.13394572265897722,
+      "w_intersection_firi_raw_m3": 65.16298294067383,
+      "w_intersection_firi_raw_se_m3": 0.14535015354416367,
+      "w_covers_h3_pct": 98.04589358494779,
+      "w_covers_h3_se_pp": 0.07893399158996534,
+      "w_covers_firi_raw_pct": 94.52018600718664,
+      "w_covers_firi_raw_se_pp": 0.2003511919961498,
+      "w_covers_firi_pct": null,
+      "pcd_points": 5228172,
+      "seed_world_min_m": 1.625,
+      "seed_obstacle_lower_bound_m": 0.5276227172775679,
+      "seed_segment_voxel_pairs": 2672096,
+      "png": {
+        "width": 1920,
+        "height": 1280,
+        "nonempty_pct": 51.6139987244898,
+        "colorful_pct": 26.682079081632654,
+        "sha256": "79162bc60ca0ef2fe09bc48bd72a3eacda21a4ae7efa6b61222fd379b25d3c09",
+        "horizontal_axis_azimuth_deg": -1.2248594311680812,
+        "elevation_deg": 32.0
+      },
+      "png_nonempty_pct": 51.6139987244898,
+      "png_colorful_pct": 26.682079081632654,
+      "png_path": "scenes/forest/short_comparison.png",
+      "w_mesh_step_m": 0.16,
+      "w_mesh_final_cache": "dense",
+      "w_mesh_sparse_attempt": false,
+      "w_mesh_crossing_retries": 0,
+      "w_mesh_attempts": [
+        {
+          "step_m": 0.16,
+          "grid_sample_upper_bound": 903990,
+          "cache": "dense"
+        }
+      ],
+      "w_query_calls_measured": 161280,
+      "metrics_path": "scenes/forest/short_metrics.json",
+      "pcd_path": "pcds/forest.pcd"
+    },
+    {
+      "scene": "forest",
+      "category": "经典",
+      "distance": "medium",
+      "commit": "300844ab5a9db7b59ee7ca6a5cab66588a2d178b",
+      "filename_png": "medium_comparison.png",
+      "pcd": {
+        "points": 5228172,
+        "min": [
+          -32.78205871582031,
+          -32.36088943481445,
+          -0.0503045879304409
+        ],
+        "max": [
+          28.1163330078125,
+          29.202341079711914,
+          14.313465118408203
+        ],
+        "quantiles_01_50_99": [
+          [
+            -30.253081531524657,
+            -29.947205753326415,
+            0.0
+          ],
+          [
+            -2.9873814582824707,
+            -2.750300884246826,
+            5.947155952453613
+          ],
+          [
+            25.918079376220703,
+            26.639615764617922,
+            12.664115505218506
+          ]
+        ],
+        "sha256": "1ae3832a7e6c8dfdb71ac29667b38ec7af9b2b1df811fe10846c890b4857d5e9",
+        "encoding": "binary_compressed"
+      },
+      "world_min_xyz_m": [
+        -33.0,
+        -33.0,
+        -0.25
+      ],
+      "world_max_xyz_m": [
+        29.0,
+        30.0,
+        15.0
+      ],
+      "voxel_count": 668024,
+      "voxel_size_m": 0.25,
+      "voxel_origin_m": [
+        -33.0,
+        -33.0,
+        -0.25
+      ],
+      "robot_radius_m": 0.2,
+      "safety_margin_m": 0.05,
+      "certificate_margin_m": 0.002,
+      "progress_m": 7,
+      "range_m": 3,
+      "generation_budget_ms": 1000,
+      "h3_max_radius_m": 8.08002985582645,
+      "h3_max_offset_m": 16.1590597116529,
+      "length_m": 33.616229026249314,
+      "z_min_m": 1.375,
+      "z_max_m": 5.875,
+      "delta_z_m": 4.5,
+      "ascent_m": 4.5,
+      "descent_m": 0.25,
+      "seed_nodes": 5,
+      "seed_xyz_m": [
+        [
+          -16.125,
+          -12.625,
+          1.625
+        ],
+        [
+          -9.375,
+          -10.125,
+          1.625
+        ],
+        [
+          2.875,
+          1.375,
+          1.375
+        ],
+        [
+          4.625,
+          5.375,
+          2.125
+        ],
+        [
+          7.875,
+          6.875,
+          5.875
+        ]
+      ],
+      "requested_waypoints_m": [
+        [
+          -16.0,
+          -13.0,
+          2.0
+        ],
+        [
+          10.0,
+          7.0,
+          6.0
+        ]
+      ],
+      "astar_grid_nodes": 108,
+      "astar_min_squared_center_steps": 13,
+      "astar_search_and_simplification_ms": 10.4264,
+      "seed_segment_clearance_check": true,
+      "w_map_build_ms": 12.003997,
+      "w_status": "SUCCESS",
+      "w_all_statuses": [
+        "SUCCESS",
+        "SUCCESS",
+        "SUCCESS",
+        "SUCCESS"
+      ],
+      "w_warm_ms": 3.041409,
+      "w_runs_ms": [
+        2.792279,
+        2.716058,
+        2.693568
+      ],
+      "w_ms": 2.716058,
+      "h3_status": "SUCCESS",
+      "h3_all_statuses": [
+        "SUCCESS",
+        "SUCCESS",
+        "SUCCESS",
+        "SUCCESS"
+      ],
+      "h3_warm_ms": 18.459467,
+      "h3_runs_ms": [
+        17.226062,
+        17.162903,
+        17.072642
+      ],
+      "h3_ms": 17.162903,
+      "firi_status": "ENDPOINT_OUTSIDE",
+      "firi_all_statuses": [
+        "ENDPOINT_OUTSIDE",
+        "ENDPOINT_OUTSIDE",
+        "ENDPOINT_OUTSIDE",
+        "ENDPOINT_OUTSIDE"
+      ],
+      "firi_warm_ms": 13.640561,
+      "firi_runs_ms": [
+        13.690572,
+        13.704291,
+        13.708792
+      ],
+      "firi_ms": 13.704291,
+      "firi_start_violation_m": 0.2718638679401675,
+      "firi_end_violation_m": 0.0,
+      "firi_seed_outside_m": 5.672216373414402,
+      "firi_seed_outside_piece_count": 5,
+      "w_primary_cells": 7,
+      "w_cells": 46,
+      "w_faces": 757,
+      "w_blend_m": 0.09,
+      "w_audit": true,
+      "w_corner_audit": true,
+      "w_voxel_pairs_checked": 919487,
+      "w_corner_witness_min_m": 0.252000099999998,
+      "w_seed_vertices_and_guide_core": true,
+      "w_query_operator_new": 0,
+      "w_query_inside_ns": 408.557495484648,
+      "w_query_inside_batch_ns": [
+        424.75267910897,
+        411.505237808549,
+        408.093919325707,
+        408.396146899458,
+        408.373389524383,
+        409.294400963275,
+        408.557495484648,
+        407.915713425647,
+        408.614208308248
+      ],
+      "w_query_inside_samples": 8305,
+      "w_query_inside_operator_new": 0,
+      "w_query_boundary_ns": 365.782552083333,
+      "w_query_boundary_batch_ns": [
+        398.490885416667,
+        383.25,
+        369.3046875,
+        367.129557291667,
+        365.782552083333,
+        360.033854166667,
+        361.426432291667,
+        359.037760416667,
+        359.376302083333
+      ],
+      "w_query_boundary_samples": 1536,
+      "w_query_boundary_operator_new": 0,
+      "w_query_outside_ns": 415.581260056938,
+      "w_query_outside_batch_ns": [
+        428.317861121426,
+        419.091595494492,
+        416.161653670009,
+        416.896893179849,
+        415.581260056938,
+        415.370714197302,
+        414.555019185543,
+        415.260552048521,
+        414.636836242109
+      ],
+      "w_query_outside_samples": 8079,
+      "w_query_outside_operator_new": 0,
+      "w_fd_max_relative_error": 5.75937689489619e-12,
+      "w_fd_samples": 1024,
+      "w_curvature_samples": 1536,
+      "w_k50_m_inv": 0.576218277772013,
+      "w_k95_m_inv": 5.67612792847536,
+      "w_k99_m_inv": 11.3659220417374,
+      "w_curved_k50_m_inv": 0.652405597842136,
+      "w_curved_k95_m_inv": 5.80942176336842,
+      "w_curved_count": 1451,
+      "w_zero_residual_max_m": 7.96376340095063e-13,
+      "w_mesh_status": "SUCCESS",
+      "w_mesh_ms": 418.475758,
+      "w_mesh_runs_ms": [
+        418.475758,
+        434.460536,
+        411.624137
+      ],
+      "w_mesh_triangles": 211188,
+      "w_mesh_vertex_max_m": 0.000599748715091601,
+      "h3_pieces": 86,
+      "firi_polyhedra": 6,
+      "qmc_samples": 524288,
+      "qmc_bins_m3": 4772,
+      "qmc_hits_w_core_h3_firi_wh3_wfiri": [
+        [
+          5577,
+          5434,
+          2998,
+          2912,
+          2884,
+          2554
+        ],
+        [
+          5550,
+          5408,
+          3012,
+          2915,
+          2905,
+          2570
+        ],
+        [
+          5596,
+          5444,
+          3015,
+          2923,
+          2907,
+          2577
+        ],
+        [
+          5562,
+          5408,
+          2963,
+          2922,
+          2868,
+          2584
+        ],
+        [
+          5553,
+          5406,
+          2963,
+          2893,
+          2864,
+          2559
+        ],
+        [
+          5585,
+          5438,
+          3010,
+          2866,
+          2902,
+          2546
+        ],
+        [
+          5622,
+          5466,
+          2991,
+          2903,
+          2877,
+          2556
+        ],
+        [
+          5556,
+          5405,
+          3014,
+          2891,
+          2908,
+          2551
+        ]
+      ],
+      "h3_unresolved": 0,
+      "w_volume_m3": 405.95240020751953,
+      "w_volume_se_m3": 0.644912676577436,
+      "w_core_m3": 395.1029739379883,
+      "w_core_se_m3": 0.5855085711943482,
+      "h3_volume_m3": 218.13536071777344,
+      "h3_volume_se_m3": 0.5626355307547074,
+      "firi_raw_volume_m3": 211.39087677001953,
+      "firi_raw_volume_se_m3": 0.4960428414594117,
+      "w_intersection_h3_m3": 210.3896713256836,
+      "w_intersection_h3_se_m3": 0.47107896725943776,
+      "w_intersection_firi_raw_m3": 186.56098175048828,
+      "w_intersection_firi_raw_se_m3": 0.3452373666939941,
+      "w_covers_h3_pct": 96.44913627639156,
+      "w_covers_h3_se_pp": 0.07288498475468624,
+      "w_covers_firi_raw_pct": 88.254036598493,
+      "w_covers_firi_raw_se_pp": 0.11718565707130314,
+      "w_covers_firi_pct": null,
+      "pcd_points": 5228172,
+      "seed_world_min_m": 1.625,
+      "seed_obstacle_lower_bound_m": 0.5302195140746173,
+      "seed_segment_voxel_pairs": 2672096,
+      "png": {
+        "width": 1920,
+        "height": 1280,
+        "nonempty_pct": 41.47363945578231,
+        "colorful_pct": 10.414806547619047,
+        "sha256": "227b6819ada876f2d1a61c43ebbb3ee10b7d47865060ec8084244d497d8e3db3",
+        "horizontal_axis_azimuth_deg": 9.093858886229498,
+        "elevation_deg": 32.0
+      },
+      "png_nonempty_pct": 41.47363945578231,
+      "png_colorful_pct": 10.414806547619047,
+      "png_path": "scenes/forest/medium_comparison.png",
+      "w_mesh_step_m": 0.1686049633,
+      "w_mesh_final_cache": "sparse",
+      "w_mesh_sparse_attempt": true,
+      "w_mesh_crossing_retries": 0,
+      "w_mesh_attempts": [
+        {
+          "step_m": 0.1686049633,
+          "grid_sample_upper_bound": 1643854,
+          "cache": "sparse"
+        }
+      ],
+      "w_query_calls_measured": 161280,
+      "metrics_path": "scenes/forest/medium_metrics.json",
+      "pcd_path": "pcds/forest.pcd"
+    },
+    {
+      "scene": "forest",
+      "category": "经典",
+      "distance": "long",
+      "commit": "300844ab5a9db7b59ee7ca6a5cab66588a2d178b",
+      "filename_png": "long_comparison.png",
+      "pcd": {
+        "points": 5228172,
+        "min": [
+          -32.78205871582031,
+          -32.36088943481445,
+          -0.0503045879304409
+        ],
+        "max": [
+          28.1163330078125,
+          29.202341079711914,
+          14.313465118408203
+        ],
+        "quantiles_01_50_99": [
+          [
+            -30.253081531524657,
+            -29.947205753326415,
+            0.0
+          ],
+          [
+            -2.9873814582824707,
+            -2.750300884246826,
+            5.947155952453613
+          ],
+          [
+            25.918079376220703,
+            26.639615764617922,
+            12.664115505218506
+          ]
+        ],
+        "sha256": "1ae3832a7e6c8dfdb71ac29667b38ec7af9b2b1df811fe10846c890b4857d5e9",
+        "encoding": "binary_compressed"
+      },
+      "world_min_xyz_m": [
+        -33.0,
+        -33.0,
+        -0.25
+      ],
+      "world_max_xyz_m": [
+        29.0,
+        30.0,
+        15.0
+      ],
+      "voxel_count": 668024,
+      "voxel_size_m": 0.25,
+      "voxel_origin_m": [
+        -33.0,
+        -33.0,
+        -0.25
+      ],
+      "robot_radius_m": 0.2,
+      "safety_margin_m": 0.05,
+      "certificate_margin_m": 0.002,
+      "progress_m": 7,
+      "range_m": 3,
+      "generation_budget_ms": 1000,
+      "h3_max_radius_m": 8.07958569984404,
+      "h3_max_offset_m": 16.1581713996881,
+      "length_m": 71.51932778518615,
+      "z_min_m": 1.125,
+      "z_max_m": 4.625,
+      "delta_z_m": 3.5,
+      "ascent_m": 4.5,
+      "descent_m": 4.0,
+      "seed_nodes": 13,
+      "seed_xyz_m": [
+        [
+          -26.125,
+          -24.125,
+          1.375
+        ],
+        [
+          -21.875,
+          -18.625,
+          1.625
+        ],
+        [
+          -16.125,
+          -12.875,
+          1.125
+        ],
+        [
+          -9.125,
+          -9.875,
+          1.625
+        ],
+        [
+          -3.625,
+          -4.375,
+          1.375
+        ],
+        [
+          -1.875,
+          -2.625,
+          2.625
+        ],
+        [
+          0.125,
+          -2.875,
+          4.625
+        ],
+        [
+          2.625,
+          -0.625,
+          3.875
+        ],
+        [
+          3.625,
+          3.625,
+          1.625
+        ],
+        [
+          9.625,
+          8.375,
+          1.375
+        ],
+        [
+          10.875,
+          9.125,
+          1.375
+        ],
+        [
+          20.625,
+          20.625,
+          1.625
+        ],
+        [
+          22.625,
+          22.625,
+          1.875
+        ]
+      ],
+      "requested_waypoints_m": [
+        [
+          -26.0,
+          -24.0,
+          1.5
+        ],
+        [
+          0.0,
+          -3.0,
+          5.0
+        ],
+        [
+          23.0,
+          23.0,
+          2.0
+        ]
+      ],
+      "astar_grid_nodes": 221,
+      "astar_min_squared_center_steps": 13,
+      "astar_search_and_simplification_ms": 43.832,
+      "seed_segment_clearance_check": true,
+      "w_map_build_ms": 12.003997,
+      "w_status": "SUCCESS",
+      "w_all_statuses": [
+        "SUCCESS",
+        "SUCCESS",
+        "SUCCESS",
+        "SUCCESS"
+      ],
+      "w_warm_ms": 7.125942,
+      "w_runs_ms": [
+        6.605329,
+        6.529011,
+        6.535339
+      ],
+      "w_ms": 6.535339,
+      "h3_status": "SUCCESS",
+      "h3_all_statuses": [
+        "SUCCESS",
+        "SUCCESS",
+        "SUCCESS",
+        "SUCCESS"
+      ],
+      "h3_warm_ms": 38.397878,
+      "h3_runs_ms": [
+        37.642075,
+        37.364804,
+        37.031353
+      ],
+      "h3_ms": 37.364804,
+      "firi_status": "SUCCESS",
+      "firi_all_statuses": [
+        "SUCCESS",
+        "SUCCESS",
+        "SUCCESS",
+        "SUCCESS"
+      ],
+      "firi_warm_ms": 34.296855,
+      "firi_runs_ms": [
+        34.087664,
+        35.021256,
+        35.440158
+      ],
+      "firi_ms": 35.021256,
+      "firi_start_violation_m": 0.0,
+      "firi_end_violation_m": 0.0,
+      "firi_seed_outside_m": 7.459257432578839,
+      "firi_seed_outside_piece_count": 8,
+      "w_primary_cells": 18,
+      "w_cells": 120,
+      "w_faces": 1884,
+      "w_blend_m": 0.09,
+      "w_audit": true,
+      "w_corner_audit": true,
+      "w_voxel_pairs_checked": 2188981,
+      "w_corner_witness_min_m": 0.252000099999996,
+      "w_seed_vertices_and_guide_core": true,
+      "w_query_operator_new": 0,
+      "w_query_inside_ns": 550.219026803175,
+      "w_query_inside_batch_ns": [
+        562.350741976303,
+        553.631082480156,
+        550.219026803175,
+        549.194179224664,
+        550.919705510181,
+        550.144253997469,
+        551.978028298631,
+        549.113539629587,
+        549.893592545726
+      ],
+      "w_query_inside_samples": 8693,
+      "w_query_inside_operator_new": 0,
+      "w_query_boundary_ns": 518.46484375,
+      "w_query_boundary_batch_ns": [
+        542.033203125,
+        528.85546875,
+        523.042317708333,
+        518.46484375,
+        521.245442708333,
+        516.407552083333,
+        513.614583333333,
+        512.970703125,
+        512.826822916667
+      ],
+      "w_query_boundary_samples": 1536,
+      "w_query_boundary_operator_new": 0,
+      "w_query_outside_ns": 585.549863476791,
+      "w_query_outside_batch_ns": [
+        601.377454167208,
+        587.917565986218,
+        584.855545442725,
+        586.46781952932,
+        585.080353660122,
+        585.549863476791,
+        585.334026784553,
+        585.3494994149,
+        586.146664933039
+      ],
+      "w_query_outside_samples": 7691,
+      "w_query_outside_operator_new": 0,
+      "w_fd_max_relative_error": 1.01836968894991e-11,
+      "w_fd_samples": 1024,
+      "w_curvature_samples": 1536,
+      "w_k50_m_inv": 0.528213958202456,
+      "w_k95_m_inv": 5.64329851653901,
+      "w_k99_m_inv": 11.4094936822611,
+      "w_curved_k50_m_inv": 0.649654678155964,
+      "w_curved_k95_m_inv": 5.80071987539032,
+      "w_curved_count": 1430,
+      "w_zero_residual_max_m": 7.74724339308285e-13,
+      "w_mesh_status": "SUCCESS",
+      "w_mesh_ms": 397.254233,
+      "w_mesh_runs_ms": [
+        394.838516,
+        397.254233,
+        407.824386
+      ],
+      "w_mesh_triangles": 277260,
+      "w_mesh_vertex_max_m": 0.000599976006075856,
+      "h3_pieces": 180,
+      "firi_polyhedra": 12,
+      "qmc_samples": 524288,
+      "qmc_bins_m3": 8843,
+      "qmc_hits_w_core_h3_firi_wh3_wfiri": [
+        [
+          8015,
+          7725,
+          3907,
+          3405,
+          3784,
+          3239
+        ],
+        [
+          8050,
+          7741,
+          3941,
+          3345,
+          3832,
+          3192
+        ],
+        [
+          8012,
+          7709,
+          3934,
+          3341,
+          3834,
+          3190
+        ],
+        [
+          8027,
+          7720,
+          3931,
+          3389,
+          3831,
+          3237
+        ],
+        [
+          7994,
+          7687,
+          3934,
+          3373,
+          3833,
+          3230
+        ],
+        [
+          7966,
+          7660,
+          3967,
+          3362,
+          3868,
+          3213
+        ],
+        [
+          7981,
+          7658,
+          3902,
+          3354,
+          3814,
+          3199
+        ],
+        [
+          8042,
+          7735,
+          3978,
+          3403,
+          3879,
+          3249
+        ]
+      ],
+      "h3_unresolved": 0,
+      "w_volume_m3": 1080.9351749420166,
+      "w_volume_se_m3": 1.3930667383626403,
+      "w_core_m3": 1039.5780658721924,
+      "w_core_se_m3": 1.5502544546557837,
+      "h3_volume_m3": 531.1993446350098,
+      "h3_volume_se_m3": 1.2460489558296997,
+      "firi_raw_volume_m3": 454.9281997680664,
+      "firi_raw_volume_se_m3": 1.2031042438096857,
+      "w_intersection_h3_m3": 517.3855304718018,
+      "w_intersection_h3_se_m3": 1.4075779395082217,
+      "w_intersection_firi_raw_m3": 434.3002452850342,
+      "w_intersection_firi_raw_se_m3": 1.1041652534916722,
+      "w_covers_h3_pct": 97.39950466755573,
+      "w_covers_h3_se_pp": 0.09236266451801337,
+      "w_covers_firi_raw_pct": 95.46566810025212,
+      "w_covers_firi_raw_se_pp": 0.06344792303218971,
+      "w_covers_firi_pct": 95.46566810025212,
+      "pcd_points": 5228172,
+      "seed_world_min_m": 1.375,
+      "seed_obstacle_lower_bound_m": 0.4853140060338675,
+      "seed_segment_voxel_pairs": 8016288,
+      "png": {
+        "width": 1920,
+        "height": 1280,
+        "nonempty_pct": 67.77311862244898,
+        "colorful_pct": 7.731026785714286,
+        "sha256": "d5e4813a96856cc9cd6f5fc27fda064c60e54c37f33829f6df9bcd5d108cbbf0",
+        "horizontal_axis_azimuth_deg": 11.800263761878625,
+        "elevation_deg": 32.0
+      },
+      "png_nonempty_pct": 67.77311862244898,
+      "png_colorful_pct": 7.731026785714286,
+      "png_path": "scenes/forest/long_comparison.png",
+      "w_mesh_step_m": 0.2284890338,
+      "w_mesh_final_cache": "sparse",
+      "w_mesh_sparse_attempt": true,
+      "w_mesh_crossing_retries": 0,
+      "w_mesh_attempts": [
+        {
+          "step_m": 0.2284890338,
+          "grid_sample_upper_bound": 1664692,
+          "cache": "sparse"
+        }
+      ],
+      "w_query_calls_measured": 161280,
+      "metrics_path": "scenes/forest/long_metrics.json",
+      "pcd_path": "pcds/forest.pcd"
+    }
+  ]
+}

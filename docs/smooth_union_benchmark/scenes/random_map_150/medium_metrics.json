@@ -1,0 +1,360 @@
+{
+  "scene": "random_map_150",
+  "category": "经典",
+  "distance": "medium",
+  "commit": "300844ab5a9db7b59ee7ca6a5cab66588a2d178b",
+  "filename_png": "medium_comparison.png",
+  "pcd": {
+    "points": 1656100,
+    "min": [
+      -25.0,
+      -25.0,
+      -0.09945924580097198
+    ],
+    "max": [
+      24.999980926513672,
+      24.999935150146484,
+      4.999911308288574
+    ],
+    "quantiles_01_50_99": [
+      [
+        -24.13581657409668,
+        -24.69162796020508,
+        0.0
+      ],
+      [
+        -0.4007493853569031,
+        1.115979552268982,
+        1.7999999523162842
+      ],
+      [
+        24.33383560180664,
+        24.306211986541747,
+        4.612217426300049
+      ]
+    ],
+    "sha256": "8b640a28b8cc7b87b0028b5700d72f63a089a1df9a96db8ffb94f4fbaf427665",
+    "encoding": "ascii"
+  },
+  "world_min_xyz_m": [
+    -25.0,
+    -25.0,
+    -0.25
+  ],
+  "world_max_xyz_m": [
+    25.0,
+    25.0,
+    5.25
+  ],
+  "voxel_count": 112869,
+  "voxel_size_m": 0.25,
+  "voxel_origin_m": [
+    -25.0,
+    -25.0,
+    -0.25
+  ],
+  "robot_radius_m": 0.2,
+  "safety_margin_m": 0.05,
+  "certificate_margin_m": 0.002,
+  "progress_m": 7,
+  "range_m": 3,
+  "generation_budget_ms": 1000,
+  "h3_max_radius_m": 8.10762716069172,
+  "h3_max_offset_m": 16.2142543213834,
+  "length_m": 39.577656975539064,
+  "z_min_m": 1.375,
+  "z_max_m": 2.375,
+  "delta_z_m": 1.0,
+  "ascent_m": 1.5,
+  "descent_m": 1.25,
+  "seed_nodes": 7,
+  "seed_xyz_m": [
+    [
+      -15.125,
+      9.875,
+      1.875
+    ],
+    [
+      -15.375,
+      4.875,
+      1.375
+    ],
+    [
+      -11.875,
+      1.125,
+      1.375
+    ],
+    [
+      -5.875,
+      -1.125,
+      2.375
+    ],
+    [
+      3.375,
+      -7.875,
+      1.625
+    ],
+    [
+      13.125,
+      -7.125,
+      1.625
+    ],
+    [
+      14.375,
+      -6.125,
+      2.125
+    ]
+  ],
+  "requested_waypoints_m": [
+    [
+      -15.0,
+      10.0,
+      2.0
+    ],
+    [
+      15.0,
+      -6.0,
+      2.6
+    ]
+  ],
+  "astar_grid_nodes": 141,
+  "astar_min_squared_center_steps": 13,
+  "astar_search_and_simplification_ms": 15.2259,
+  "seed_segment_clearance_check": true,
+  "w_map_build_ms": 1.139694,
+  "w_status": "SUCCESS",
+  "w_all_statuses": [
+    "SUCCESS",
+    "SUCCESS",
+    "SUCCESS",
+    "SUCCESS"
+  ],
+  "w_warm_ms": 2.373367,
+  "w_runs_ms": [
+    2.228017,
+    2.200007,
+    2.263736
+  ],
+  "w_ms": 2.228017,
+  "h3_status": "SUCCESS",
+  "h3_all_statuses": [
+    "SUCCESS",
+    "SUCCESS",
+    "SUCCESS",
+    "SUCCESS"
+  ],
+  "h3_warm_ms": 16.48719,
+  "h3_runs_ms": [
+    16.2982,
+    16.29787,
+    16.338449
+  ],
+  "h3_ms": 16.2982,
+  "firi_status": "SUCCESS",
+  "firi_all_statuses": [
+    "SUCCESS",
+    "SUCCESS",
+    "SUCCESS",
+    "SUCCESS"
+  ],
+  "firi_warm_ms": 7.114662,
+  "firi_runs_ms": [
+    7.070972,
+    7.411363,
+    6.779121
+  ],
+  "firi_ms": 7.070972,
+  "firi_start_violation_m": 0.0,
+  "firi_end_violation_m": 0.0,
+  "firi_seed_outside_m": 1.290766117989788,
+  "firi_seed_outside_piece_count": 5,
+  "w_primary_cells": 8,
+  "w_cells": 54,
+  "w_faces": 904,
+  "w_blend_m": 0.09,
+  "w_audit": true,
+  "w_corner_audit": true,
+  "w_voxel_pairs_checked": 391251,
+  "w_corner_witness_min_m": 0.252000099999996,
+  "w_seed_vertices_and_guide_core": true,
+  "w_query_operator_new": 0,
+  "w_query_inside_ns": 414.604536489152,
+  "w_query_inside_batch_ns": [
+    428.005807582731,
+    416.684527722989,
+    414.777668200745,
+    414.711921981153,
+    412.122726276572,
+    413.046351084813,
+    412.339688801227,
+    413.492439184747,
+    414.604536489152
+  ],
+  "w_query_inside_samples": 9126,
+  "w_query_inside_operator_new": 0,
+  "w_query_boundary_ns": 370.880208333333,
+  "w_query_boundary_batch_ns": [
+    404.356770833333,
+    390.815104166667,
+    381.388020833333,
+    374.798828125,
+    370.880208333333,
+    368.647135416667,
+    368.112630208333,
+    368.477864583333,
+    365.33984375
+  ],
+  "w_query_boundary_samples": 1536,
+  "w_query_boundary_operator_new": 0,
+  "w_query_outside_ns": 415.01501791127,
+  "w_query_outside_batch_ns": [
+    426.5500137779,
+    419.860705428493,
+    417.107880958942,
+    416.244006613392,
+    414.202259575641,
+    412.898732433177,
+    414.271011297878,
+    415.01501791127,
+    414.975062000551
+  ],
+  "w_query_outside_samples": 7258,
+  "w_query_outside_operator_new": 0,
+  "w_fd_max_relative_error": 5.40468708514433e-12,
+  "w_fd_samples": 1024,
+  "w_curvature_samples": 1536,
+  "w_k50_m_inv": 0.576070138170751,
+  "w_k95_m_inv": 5.18477635995152,
+  "w_k99_m_inv": 10.6299897582093,
+  "w_curved_k50_m_inv": 0.675239829527906,
+  "w_curved_k95_m_inv": 5.3442818184614,
+  "w_curved_count": 1428,
+  "w_zero_residual_max_m": 6.28547920851069e-13,
+  "w_mesh_status": "SUCCESS",
+  "w_mesh_ms": 66.763644,
+  "w_mesh_runs_ms": [
+    66.001021,
+    66.763644,
+    66.919904
+  ],
+  "w_mesh_triangles": 215988,
+  "w_mesh_vertex_max_m": 0.000599807255330142,
+  "h3_pieces": 100,
+  "firi_polyhedra": 9,
+  "qmc_samples": 524288,
+  "qmc_bins_m3": 3185,
+  "qmc_hits_w_core_h3_firi_wh3_wfiri": [
+    [
+      10764,
+      9690,
+      6072,
+      6529,
+      5987,
+      6254
+    ],
+    [
+      10753,
+      9640,
+      6030,
+      6498,
+      5957,
+      6244
+    ],
+    [
+      10751,
+      9646,
+      6039,
+      6507,
+      5959,
+      6235
+    ],
+    [
+      10765,
+      9661,
+      6066,
+      6528,
+      5980,
+      6266
+    ],
+    [
+      10785,
+      9677,
+      6020,
+      6513,
+      5941,
+      6255
+    ],
+    [
+      10769,
+      9679,
+      6091,
+      6490,
+      5997,
+      6215
+    ],
+    [
+      10756,
+      9657,
+      6049,
+      6496,
+      5971,
+      6235
+    ],
+    [
+      10762,
+      9660,
+      6099,
+      6573,
+      6011,
+      6298
+    ]
+  ],
+  "h3_unresolved": 0,
+  "w_volume_m3": 523.0797290802002,
+  "w_volume_se_m3": 0.18584218321014334,
+  "w_core_m3": 469.650936126709,
+  "w_core_se_m3": 0.29357753089536176,
+  "h3_volume_m3": 294.42636489868164,
+  "h3_volume_se_m3": 0.4902909439204748,
+  "firi_raw_volume_m3": 316.7091178894043,
+  "firi_raw_volume_se_m3": 0.46139582066490026,
+  "w_intersection_h3_m3": 290.39870262145996,
+  "w_intersection_h3_se_m3": 0.39502903550241636,
+  "w_intersection_firi_raw_m3": 303.75741958618164,
+  "w_intersection_firi_raw_se_m3": 0.4264319023120384,
+  "w_covers_h3_pct": 98.63203070193538,
+  "w_covers_h3_se_pp": 0.036772037415303487,
+  "w_covers_firi_raw_pct": 95.9105382284114,
+  "w_covers_firi_raw_se_pp": 0.04510004103055297,
+  "w_covers_firi_pct": 95.9105382284114,
+  "pcd_points": 1656100,
+  "seed_world_min_m": 1.625,
+  "seed_obstacle_lower_bound_m": 0.5194947513529551,
+  "seed_segment_voxel_pairs": 677214,
+  "png": {
+    "width": 1920,
+    "height": 1280,
+    "nonempty_pct": 53.80298681972789,
+    "colorful_pct": 11.10905612244898,
+    "sha256": "c17579a0400f44d0f1d6aeb6fff3ad5509240eaf39049122ce6c8f0d8f781751",
+    "horizontal_axis_azimuth_deg": -58.47420361007437,
+    "elevation_deg": 42.0
+  },
+  "png_nonempty_pct": 53.80298681972789,
+  "png_colorful_pct": 11.10905612244898,
+  "png_path": "scenes/random_map_150/medium_comparison.png",
+  "w_mesh_step_m": 0.1788797607,
+  "w_mesh_final_cache": "dense",
+  "w_mesh_sparse_attempt": false,
+  "w_mesh_crossing_retries": 0,
+  "w_mesh_attempts": [
+    {
+      "step_m": 0.1788797607,
+      "grid_sample_upper_bound": 1216037,
+      "cache": "dense"
+    }
+  ],
+  "w_query_calls_measured": 161280,
+  "metrics_path": "scenes/random_map_150/medium_metrics.json",
+  "pcd_path": "pcds/random_map_150.pcd"
+}
