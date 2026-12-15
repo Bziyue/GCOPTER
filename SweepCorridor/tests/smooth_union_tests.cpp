@@ -96,6 +96,11 @@ FieldJet bruteForce(const SmoothUnionCorridor& corridor, const Vec3& point) {
     }
     auto reference = referenceEnvelope(cells, corridor.blendWidth(), true);
     reference.value += corridor.inset();
+    if (cells.size() > 1) {
+        const auto wide = referenceEnvelope(cells, 4 * corridor.blendWidth(), true);
+        reference.value = (1.33 * reference.value - 0.33 * (wide.value + corridor.inset())) / 1.66;
+        reference.gradient = ((1.33 * reference.gradient - 0.33 * wide.gradient) / 1.66).eval();
+    }
     return reference;
 }
 
@@ -111,6 +116,7 @@ double checkJet(const SmoothUnionCorridor& corridor, const Vec3& point) {
     constexpr double tolerance = 1e-14;
     assert(std::abs(actual.value - expected.value) < tolerance);
     assert((actual.gradient - expected.gradient).norm() < tolerance);
+    assert(actual.gradient.norm() <= 1 + tolerance);
     assert(corridor.contains(point) == (actual.value <= 0));
 
     // 对公开场本身做世界坐标中心差分。
@@ -205,6 +211,55 @@ void maps(const sc::Bounds& world) {
 }
 
 /**
+ * @brief 单个悬垂体素在折角外侧造成斜切，核对补全视点、同框重叠与原始种子。
+ * @return 无返回值，未补回可见点、辅助单元断开或证书失败时断言失败。
+ */
+void overhangingCorner() {
+    const sc::Bounds world{{-10, -10, -1}, {10, 10, 3}};
+    const Path seed{{-2, 0, 0}, {2, 0, 0}, {2, 3, 0}};
+    const auto map = sc::ObstacleIndex::fromOccupiedVoxels({{-1.5, -2.5, 0.5}}, 0.25);
+    const Vec3 target(-2, -3, 0);
+    assert(map.segmentFree(seed.front(), target, 0.252));
+    SmoothUnionOptions options;
+    options.explore_rays = 0;
+    const auto primary = SmoothUnionGenerator(options).generate(seed, map, world);
+    assert(primary && primary.corridor.cellCount() == 2 && !primary.corridor.contains(target));
+    options.explore_rays = 4;
+    const auto result = SmoothUnionGenerator(options).generate(seed, map, world);
+    const auto& corridor = result.corridor;
+    assert(result && sc::auditSmoothUnion(corridor, map, world, options));
+    assert(corridor.primaryCellCount() == 2 && corridor.contains(target));
+    assert(!corridor.contains({-1.5, -2.5, 0.5}));
+    const int witness = corridor.witnessCell(target);
+    assert(witness >= 2 && corridor.repairField(witness, target).value < 0);
+    const auto& bridge = corridor.cells()[witness];
+    const auto& parent = corridor.cells().front();
+    assert(bridge.lower == parent.lower && bridge.upper == parent.upper);
+    assert((bridge.first - target).norm() < 1e-12 && bridge.last == bridge.first);
+    bool overlap = false;
+    for (int step = 0; step <= 100; ++step) {
+        const Vec3 point = seed.front() + (step / 100.0) * (target - seed.front());
+        overlap |= corridor.repairField(0, point).value < 0 && corridor.repairField(witness, point).value < 0;
+    }
+    assert(overlap && checkJet(corridor, target) < 1e-7);
+    for (int index = 0; index < 2; ++index) {
+        assert(corridor.repairField(index, seed[index]).value < 0);
+        assert(corridor.repairField(index, seed[index + 1]).value < 0);
+        for (const auto& control : corridor.spine()[index]) {
+            assert(corridor.repairField(index, control).value < 0);
+        }
+    }
+
+    // 总容量紧张时优先保留常规视点，不得把可选探索当成必需容量。
+
+    options.max_cells = 5;
+    const auto limited = SmoothUnionGenerator(options).generate(seed, map, world);
+    assert(limited && limited.corridor.cellCount() <= options.max_cells);
+    assert(!limited.corridor.contains(target));
+    assert(sc::auditSmoothUnion(limited.corridor, map, world, options));
+}
+
+/**
  * @brief 构造可定位的面切换、单元切换和两相向面外部驻点。
  * @param world 不截断测试局部框的世界边界（米）。
  * @return 最大中心差分相对误差；驻点无法以固定见证恢复时断言失败。
@@ -235,9 +290,12 @@ double derivativesAndRepair(const sc::Bounds& world) {
     assert(result && result.corridor.cellCount() == 3);
     const auto& corridor = result.corridor;
     const double transition = corridor.blendWidth() / 2;
-    for (double offset : {-transition, transition / 2, transition, transition * 2}) {
+    for (double offset : {-4 * transition, -transition, transition / 2, transition, transition * 2, 4 * transition}) {
         worst = std::max(worst, checkJet(corridor, {offset, -1.5, 0}));
     }
+    const Vec3 overlap(2 * transition, -1.5, 0);
+    const auto tail = corridor.query(overlap);
+    assert(tail.value > 0 && tail.gradient.x() < -1 / 1.66);
     Vec3 point(0, -1.5, 0);
     const auto stationary = corridor.query(point);
     assert(stationary.value > 0 && stationary.gradient.norm() < 1e-14);
@@ -553,6 +611,21 @@ void edgeCases(const sc::Bounds& world) {
         assert(huge.corridor.query(obstacle).value > 0);
         assert(huge.corridor.repairField(0, obstacle).value > 0);
     }
+
+    // 窄全局带宽与中等大坐标叠加时，双带宽损失回收不得因双精度舍入突破严格内接。
+    {
+        const sc::Bounds tight_world{{799990.0, -600010.0, -0.252000101}, {800010.0, -599990.0, 20.0}};
+        const auto single = sc::ObstacleIndex::fromPoints({{800000.0, -600000.0, 11.0}});
+        SmoothUnionOptions tight_options;
+        tight_options.explore_rays = 0;
+        const auto tight = SmoothUnionGenerator(tight_options).generate(
+            {{799999.25, -600001.0, 0.0}, {799999.25, -600001.0, 12.0}}, single, tight_world);
+        assert(tight);
+        assert(sc::auditSmoothUnion(tight.corridor, single, tight_world, tight_options));
+        const Vec3 outside(799999.8487999394, -600000.2016000795, 11.0);
+        assert(!tight.corridor.contains(outside));
+        assert(tight.corridor.query(outside).value > 0);
+    }
 }
 
 } // namespace
@@ -566,6 +639,7 @@ int main() {
     const sc::Bounds world{Vec3::Constant(-10), Vec3::Constant(10)};
     failures(world);
     maps(world);
+    overhangingCorner();
     largeSpheres(world);
     translatedGeometry();
     roundedSpans(world);

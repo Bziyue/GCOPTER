@@ -4,6 +4,7 @@
 #include <cmath>
 #include <iostream>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <vector>
 
@@ -136,6 +137,58 @@ void latticeModes() {
 }
 
 /**
+ * @brief 逐格实测折角附近的横向变号边，验证跳步后仍以真实端点插值。
+ * @return 无返回值，缺少交点或使用估计值插值时抛出异常。
+ */
+void exactCrossings() {
+    const Bounds bounds{{-10, -10, -1}, {10, 10, 3}};
+    const std::vector<Vec3> seed{{-2, 0, 0}, {2, 0, 0}, {2, 3, 0}};
+    const auto map = ObstacleIndex::fromOccupiedVoxels({{-1.5, -2.5, 0.5}}, 0.25);
+    const auto result = SmoothUnionGenerator().generate(seed, map, bounds);
+    if (!result || !result.corridor.contains({-2, -3, 0})) {
+        throw std::runtime_error("uncovered corner");
+    }
+    const auto& corridor = result.corridor;
+    const Vec3 origin = corridor.bounds().lower;
+    constexpr double step = 0.23;
+    const auto start = mesh::Clock::now();
+    std::vector<mesh::GridBox> boxes;
+    const auto count = mesh::planGrid(corridor, origin, step, {}, start, boxes);
+    const auto surface = mesh::extractGrid(corridor, origin, step, boxes, count, {}, start);
+    std::set<std::array<double, 3>> vertices;
+    for (const auto& point : surface.points) {
+        vertices.insert({point.x, point.y, point.z});
+    }
+    const auto sample = [&](const mesh::Grid& key) {
+        const Vec3 point = origin + step * key.cast<double>();
+        return mesh::Sample{key, point, corridor.query(point).value};
+    };
+    std::size_t crossings = 0;
+    for (const auto& box : boxes) {
+        for (int z = box.lower.z(); z <= box.upper.z(); ++z) {
+            for (int y = box.lower.y(); y <= box.upper.y(); ++y) {
+                auto left = sample({box.lower.x(), y, z});
+                for (int x = box.lower.x() + 1; x <= box.upper.x(); ++x) {
+                    const auto right = sample({x, y, z});
+                    if ((left.value <= 0) != (right.value <= 0)) {
+                        const Vec3 point = left.value <= 0 ? mesh::interpolate(corridor, left, right)
+                                                          : mesh::interpolate(corridor, right, left);
+                        if (!vertices.count({point.x(), point.y(), point.z()})) {
+                            throw std::runtime_error("incorrect crossing after lattice skip");
+                        }
+                        ++crossings;
+                    }
+                    left = right;
+                }
+            }
+        }
+    }
+    if (crossings == 0) {
+        throw std::runtime_error("expected transverse crossings");
+    }
+}
+
+/**
  * @brief 用重叠大框验证预检降采样，逐项压低限额并要求受控失败。
  * @return 无返回值；未降采样、超限返回部分网格或未超时均抛出异常。
  */
@@ -262,6 +315,7 @@ int main() {
     checkSurface(result.corridor, mesh::extract(result.corridor));
     thinCorridor();
     latticeModes();
+    exactCrossings();
     extractionLimits();
     gridOverflow();
     negativeOriginAndPinchedChannel();

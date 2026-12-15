@@ -209,7 +209,7 @@ inline double clearance(const SmoothUnionCell& cell) {
  */
 inline double faceWidth(double slack, double blend, std::size_t faces) {
     constexpr double slack_ratio = 0.82;
-    const double width = faces > 20 ? 0.075 : std::clamp(6 * blend, 0.32, 0.5);
+    const double width = faces > 20 ? 0.09 : std::clamp(6 * blend, 0.32, 0.45);
     return std::min(slack_ratio * slack, width);
 }
 
@@ -222,7 +222,7 @@ inline double faceWidth(double slack, double blend, std::size_t faces) {
 inline double tuneWidths(std::vector<SmoothUnionCell>& cells, const Deadline& deadline) {
     constexpr double diameter_offset = 0.95;
     constexpr double diameter_scale = 0.06;
-    constexpr double minimum_blend = 0.073;
+    constexpr double minimum_blend = 0.09;
     constexpr double maximum_blend = 0.11;
     constexpr double slack_ratio = 0.55;
     std::vector<double> widths;
@@ -237,7 +237,7 @@ inline double tuneWidths(std::vector<SmoothUnionCell>& cells, const Deadline& de
         return cell.faces.size() > 20;
     });
     if (static_cast<std::size_t>(dense) > cells.size() / 2) {
-        blend = std::min(blend, 0.027);
+        blend = std::min(blend, 0.055);
     }
 
     // 后续只减小并集损失，不回写前面已经选定的面带宽。
@@ -286,17 +286,151 @@ inline bool extends(const SmoothUnionCell& cell, const std::vector<SmoothUnionCe
 }
 
 /**
+ * @brief 估计视点到已知硬半空间交并集的缺口，用于排序，不参与安全认证。
+ * @param cells 当前已裁剪的全部单元。
+ * @param point 候选视点（米）。
+ * @param cutoff 无法超过当前最优评分时的提前退出阈值。
+ * @param deadline 构造时限。
+ * @return 各单元最大面距离的最小值（截断到一米），低于阈值时可提前返回。
+ */
+inline double coverageGap(const std::vector<SmoothUnionCell>& cells, const Vec3& point,
+                          double cutoff, Deadline& deadline) {
+    double gap = 1;
+    for (const auto& cell : cells) {
+        deadline.obstacle();
+        double lower = cell.lowerBound(point);
+        if (lower >= gap) {
+            continue;
+        }
+        for (std::size_t side = box_faces; side < cell.faces.size() && lower < gap; ++side) {
+            deadline.obstacle();
+            lower = std::max(lower, cell.faces[side].signedDistance(point));
+        }
+        gap = std::min(gap, lower);
+        if (gap <= cutoff) {
+            break;
+        }
+    }
+    return gap;
+}
+
+/**
+ * @brief 从真实自由空间反查被斜分离面切去的视点，以保护弦连接主单元严格内核。
+ * @param scene 原始实体索引、探索参数和时限。
+ * @param[in,out] cells 已认证的单元，成功时末尾追加一个同框辅助单元。
+ * @param index 主单元编号。
+ * @param side 横截面的单位基向量。
+ * @param phase 采样相位，单位为一个方向间隔。
+ * @param blend 并集窄带宽（米）。
+ * @param input 同框完整候选包。
+ * @param[in,out] work 裁面临时缓冲。
+ * @return 无返回值，净空或面容量不足时跳过可选视点，超时仍中断构造。
+ */
+inline void bridgeGap(const Scene& scene, std::vector<SmoothUnionCell>& cells, std::size_t index,
+                      const Vec3& side, double phase, double blend, const Candidates& input, Workspace& work) {
+    constexpr int directions = 10;
+    constexpr double minimum_score = 0.04;
+    const auto& parent = cells[index];
+    const Vec3 edge = parent.last - parent.first;
+    const Vec3 vertical = edge.normalized().cross(side);
+    const double radius = std::min(3.0, scene.options.local_range);
+    const double padding = static_cast<double>(scene.padding);
+    double best = minimum_score;
+    SmoothUnionCell cell;
+    cell.lower = parent.lower;
+    cell.upper = parent.upper;
+    cell.cap_width = parent.cap_width;
+
+    // 只接受直视可达的目标，优先补全同时具有覆盖缺口和实体净空的位置。
+
+    for (double fraction : {0.5, 0.0, 1.0}) {
+        const Vec3 anchor = parent.first + fraction * edge;
+        for (int ray = 0; ray < directions; ++ray) {
+            scene.deadline.check();
+            const double angle = 2 * pi * (ray + phase) / directions;
+            const Vec3 direction = std::cos(angle) * side + std::sin(angle) * vertical;
+            for (double scale : {1.0, 0.66}) {
+                scene.deadline.check();
+                const Vec3 point = anchor + radius * scale * direction;
+                const double room = -parent.lowerBound(point);
+                if (room < 0.18) {
+                    continue;
+                }
+                const double gap = coverageGap(cells, point, best, scene.deadline);
+                if (gap <= best) {
+                    continue;
+                }
+                const double free = scene.map.nearestDistance(point, padding + 1) - padding;
+                scene.deadline.check();
+                const double score = gap * std::min({room, free, 1.0});
+                if (score > best) {
+                    const bool clear = scene.map.segmentFree(anchor, point, padding + 0.005);
+                    scene.deadline.check();
+                    if (clear) {
+                        best = score;
+                        cell.first = anchor;
+                        cell.last = point;
+                    }
+                }
+            }
+        }
+    }
+    if (best <= minimum_score) {
+        return;
+    }
+
+    // 缩短保护弦以免近端障碍再次造成斜切。两端都在新内核内，近端还须在主内核内。
+
+    const Vec3 delta = cell.last - cell.first;
+    const double margin = coreMargin(parent, blend);
+    const double limit = std::min(0.95, reach(parent, cell.first, delta, margin));
+    cell.first += 0.94 * limit * delta;
+    for (std::size_t side_index = 0; side_index < parent.faces.size(); ++side_index) {
+        scene.deadline.obstacle();
+        const double slack = -safeSignedDistance(parent.faces[side_index], cell.first);
+        if (!(slack > margin + capMargin(parent, side_index))) {
+            return;
+        }
+    }
+    try {
+        inflate(scene, input, cell, work);
+    } catch (const Failure& failure) {
+        if (failure.status != Status::InsufficientClearance && failure.status != Status::Capacity) {
+            throw;
+        }
+        return;
+    }
+    const double slack = clearance(cell);
+    cell.face_width = faceWidth(slack, blend, cell.faces.size());
+    const double required = coreMargin(cell, blend);
+    if (!(slack > required)) {
+        return;
+    }
+    for (std::size_t side_index = 0; side_index < cell.faces.size(); ++side_index) {
+        scene.deadline.obstacle();
+        const double face_required = required + capMargin(cell, side_index);
+        if (!(-safeSignedDistance(cell.faces[side_index], cell.first) > face_required &&
+              -safeSignedDistance(cell.faces[side_index], cell.last) > face_required)) {
+            return;
+        }
+    }
+    cell.first = cell.last;
+    cells.push_back(std::move(cell));
+}
+
+/**
  * @brief 在主单元内核沿交错横向射线及长段轴向射线逐个构造辅助单元。
  * @param scene 有效地图和正的横向射线数。
  * @param[in,out] cells 已确定带宽的主单元和此前的辅助单元，向末尾追加新凸体。
  * @param index 从零开始的主单元序号。
+ * @param remaining 尚未探索的后续主单元数，用于优先保障常规射线容量。
  * @param blend 最终并集带宽（米）。
  * @param input 与主单元同框的原始候选。
  * @param[in,out] work 供各视点复用的独占工作区。
  * @return 无返回值；短射线跳过，容量、时限或分离失败时中断。
  */
 inline void exploreCell(const Scene& scene, std::vector<SmoothUnionCell>& cells, std::size_t index,
-                        double blend, const Candidates& input, Workspace& work) {
+                        std::size_t remaining, double blend, const Candidates& input, Workspace& work) {
     constexpr double vertical_tolerance = 0.01;
     constexpr double axial_length = 3.0;
     constexpr double phase_shift = 0.25;
@@ -374,6 +508,19 @@ inline void exploreCell(const Scene& scene, std::vector<SmoothUnionCell>& cells,
             break;
         }
     }
+
+    // 每组至多补两条保护弦。预留后续每段的全部横向、轴向射线，除法避免容量乘积溢出。
+
+    if (input.ids.empty() || scene.options.local_range <= minimum_reach) {
+        return;
+    }
+    for (double phase : {0.0, 0.5}) {
+        const auto slots = scene.options.max_cells - cells.size();
+        if (slots == 0 || remaining > (slots - 1) / static_cast<std::size_t>(rays + 2)) {
+            break;
+        }
+        bridgeGap(scene, cells, index, side, phase, blend, input, work);
+    }
 }
 
 /**
@@ -394,9 +541,9 @@ inline std::vector<std::size_t> explore(const Scene& scene, double blend, std::v
     Workspace work;
     for (std::size_t index = 0; index < primary; ++index) {
         if (index < cache.size()) {
-            exploreCell(scene, cells, index, blend, cache[index], work);
+            exploreCell(scene, cells, index, primary - index - 1, blend, cache[index], work);
         } else {
-            exploreCell(scene, cells, index, blend, candidates(scene, cells[index]), work);
+            exploreCell(scene, cells, index, primary - index - 1, blend, candidates(scene, cells[index]), work);
         }
         ends[index] = cells.size();
     }

@@ -114,13 +114,14 @@ struct Sample {
 
 /**
  * @brief 共享格点。四面体的边从较小端点出发只有七种非零偏移。
- * 各层梯度是单位法向的凸组合，故场为 1-Lipschitz。相邻格点的绝对值下界超过三步时，
- * 只传递同号且扣除一步的下界；它仍超过立方体对角线，所有变号单元的角点均为实测值。
+ * 归一化场为 1-Lipschitz。绝对值下界超过一步时只传递同号且扣除一步的下界，
+ * 变号立方体内插值前再补算真实值，不能用下界代替交点计算所需的端点值。
  */
 struct Lattice {
     double value = std::numeric_limits<double>::quiet_NaN();
     std::array<std::uint32_t, 7> cuts{};
     bool visited = false;
+    bool estimated = false;
 };
 
 /**
@@ -139,7 +140,7 @@ inline Vec3 interpolate(const SmoothUnionCorridor& corridor, const Sample& insid
     for (int iteration = 0; iteration < 4; ++iteration) {
         const Vec3 point = inside.point + fraction * delta;
         const auto jet = corridor.query(point);
-        if (std::abs(jet.value) < 0.001) {
+        if (std::abs(jet.value) < 0.0006) {
             return point;
         }
         if (jet.value > 0) {
@@ -256,17 +257,21 @@ inline Marker extractGrid(const SmoothUnionCorridor& corridor, const Vec3& origi
     const double guard = 64 * std::numeric_limits<double>::epsilon() *
                          (1 + origin.cwiseAbs().maxCoeff() + step * max_index);
     const double advance = step + guard;
+    const auto evaluate = [&](const Vec3& point) {
+        const double value = corridor.query(point).value;
+        if (!std::isfinite(value)) {
+            throw std::runtime_error("non-finite smooth union field");
+        }
+        return value;
+    };
     const auto sample = [&](const Grid& index, double previous) -> Lattice& {
         auto& entry = lookup(index);
         if (std::isnan(entry.value)) {
-            if (std::abs(previous) > 3 * advance) {
+            if (std::abs(previous) > advance) {
+                entry.estimated = true;
                 entry.value = previous - std::copysign(advance, previous);
             } else {
-                const Vec3 point = origin + step * index.cast<double>();
-                entry.value = corridor.query(point).value;
-                if (!std::isfinite(entry.value)) {
-                    throw std::runtime_error("non-finite smooth union field");
-                }
+                entry.value = evaluate(origin + step * index.cast<double>());
             }
         }
         return entry;
@@ -308,7 +313,13 @@ inline Marker extractGrid(const SmoothUnionCorridor& corridor, const Vec3& origi
         std::array<Sample, 8> corners;
         for (std::size_t index = 0; index < corners.size(); ++index) {
             const Grid key = base + offsets[index];
-            corners[index] = {key, origin + step * key.cast<double>(), values[index]};
+            auto& entry = lookup(key);
+            const Vec3 point = origin + step * key.cast<double>();
+            if (entry.estimated) {
+                entry.value = evaluate(point);
+                entry.estimated = false;
+            }
+            corners[index] = {key, point, entry.value};
         }
         for (const auto& tetrahedron : tetrahedra) {
             const Sample* inside[4];
