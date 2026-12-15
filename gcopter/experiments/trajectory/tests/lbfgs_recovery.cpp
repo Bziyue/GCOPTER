@@ -1,4 +1,5 @@
-// Imported regression from diff-planner-swarm 7e41f0d; include path adapted.
+// 原有 L-BFGS 回归来自 diff-planner-swarm 7e41f0d，另测样条候选拒绝后的恢复。
+#include "SplineTrajectory/SplineOptimizer.hpp"
 #include "gcopter/lbfgs.hpp"
 
 #include <cassert>
@@ -163,6 +164,59 @@ namespace
            lbfgs::LBFGS_CONVERGENCE);
     assert(x(0) == 0.0 && cost == 0.0);
   }
+
+    /** @brief 直接优化物理时间，首步跨过零时长后必须缩步并同步接受点。 */
+    void checkSplineRecovery()
+    {
+        using Spline = SplineTrajectory::CubicSplineND<3>;
+        struct Maps
+        {
+            SplineTrajectory::IdentityTimeMap time;
+            SplineTrajectory::IdentitySpatialMap<3> space;
+            SplineTrajectory::NoAuxiliaryMap auxiliary;
+        };
+        struct DurationCost
+        {
+            double operator()(const SplineTrajectory::ParameterView<Spline> &state,
+                              SplineTrajectory::ParameterGradientView<Spline> &gradient) const
+            {
+                const double delta = state.durations.front() - 0.25;
+                gradient.durations[0] += 2 * delta;
+                return delta * delta;
+            }
+        };
+        struct Context
+        {
+            SplineTrajectory::SplineOptimizer<Spline, Maps> optimizer;
+            struct Objective
+            {
+                DurationCost parameter;
+            } objective;
+            int rejected = 0;
+        } context;
+        SplineTrajectory::SplineInput<3> input;
+        input.durations = {0.75};
+        input.waypoints.resize(2, 3);
+        input.waypoints << 0,0,0, 1,0,0;
+        assert(context.optimizer.prepare(input, context.objective));
+        auto x = context.optimizer.initialGuess();
+        const auto evaluate = [](void *data, const Eigen::VectorXd &candidate, Eigen::VectorXd &gradient)
+        {
+            auto &run = *static_cast<Context *>(data);
+            const auto result = run.optimizer.evaluate(candidate, gradient, run.objective);
+            if (!result)
+            {
+                ++run.rejected;
+                assert(candidate[0] <= 0 && !std::isfinite(result.cost) && gradient.isZero());
+            }
+            return result.cost;
+        };
+        double cost = 0;
+        const int code = lbfgs::lbfgs_optimize(x, cost, evaluate, nullptr, nullptr, &context, {});
+        assert(code == lbfgs::LBFGS_CONVERGENCE && context.rejected > 0);
+        assert(context.optimizer.update(x));
+        assert(std::abs(context.optimizer.polynomial().duration() - 0.25) < 1e-10);
+    }
 }
 
 /** @brief 运行独立求解器的定义域、梯度、恢复和有限重试回归。 @return 断言通过返回零。 */
@@ -173,4 +227,5 @@ int main()
   CheckRollbackAndRetryBound();
   CheckRestartBoundAndProgress();
   CheckExactStationaryIterate();
+  checkSplineRecovery();
 }

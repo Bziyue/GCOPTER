@@ -44,15 +44,14 @@ int main(int argc,char**argv) {try {
   }
   std::vector<double> arc{0};for(size_t i=1;i<seed.size();++i)arc.push_back(arc.back()+(seed[i]-seed[i-1]).norm());
   const int pieces=std::max(2,int(std::ceil(arc.back()/spacing)));
-  Opt::Problem problem;problem.waypoints.resize(pieces+1,3);
+  SplineTrajectory::SplineInput<3> problem;
+  problem.waypoints.resize(pieces+1,3);
   for(int i=0;i<=pieces;++i) {
     double s=arc.back()*i/pieces;auto it=std::upper_bound(arc.begin(),arc.end(),s);
     int k=std::clamp(int(it-arc.begin())-1,0,int(seed.size())-2);
     problem.waypoints.row(i)=(seed[k]+(seed[k+1]-seed[k])*((s-arc[k])/(arc[k+1]-arc[k]))).transpose();
   }
   problem.durations.assign(pieces,arc.back()/pieces/2.0);
-  problem.boundary.start_velocity=problem.boundary.end_velocity=Vec3::Zero();
-  problem.boundary.start_acceleration=problem.boundary.end_acceleration=Vec3::Zero();
   Polys empty(1);empty[0].resize(0,4);Eigen::VectorXi ids=Eigen::VectorXi::Zero(pieces);
   Eigen::VectorXd limits(5),weights(5);limits<<4,2.1,1.05,2,12;weights<<0,1e4,1e4,1e4,1e5;
   std::ofstream out(dir/"runs.jsonl");out<<std::setprecision(12);
@@ -63,8 +62,15 @@ int main(int argc,char**argv) {try {
     auto audit=[&](const Vec3& p,double u){return tubeValue(direct.corridor,p,u);};
     const std::string query_mode="cubic-first",geometry_mode="h3";
     const double generation_ms=ellipse?direct.metrics.total_ms:firi.total_ms;
-    clock=Clock::now();Run run;SplineTrajectory::OptimizerOptions config;config.energy_weight=1;config.integration_steps=steps;
-    if(!run.optimizer.prepare(problem,config))throw std::runtime_error("prepare failed");
+    clock = Clock::now();
+    Run run;
+    SplineTrajectory::OptimizerOptions config;
+    config.energy_weight = 1;
+    config.duration_weight = 20;
+    config.integration_steps = steps;
+    Run::Objective costs{run.cost, {&run}};
+    if (!run.optimizer.prepare(problem, config, costs))
+        throw std::runtime_error("prepare failed");
     run.query=std::make_unique<BenchmarkTubeQuery>(direct.corridor,profile);
     run.cost.query=run.query.get();
     flatness::FlatnessMap flat;flat.reset(.61,9.8,.70,.80,.01,.0001);
@@ -74,11 +80,12 @@ int main(int argc,char**argv) {try {
     run.cost.bezier=bezier;
     run.cost.keep_tube_integral=constraint=="bezier";
     if(bezier) {
-      if(!run.optimizer.updateAccepted(x))throw std::runtime_error("initial spline failed");
+      if(!run.optimizer.update(x))throw std::runtime_error("initial spline failed");
       run.cost.dynamics.penalty_weights(1)=0;
       run.bezier_cost.position.cost=&run.cost;
       run.bezier_cost.position.assign(run.optimizer.polynomial(),depth);
-      run.bezier_cost.configure(pieces,depth,limits(0),weights(1),.01);
+      if (!run.bezier_cost.prepare(pieces, depth, limits(0), weights(1), .01))
+          throw std::runtime_error("invalid penalty topology");
     }
     std::string init_hash=hash(x);if(expected_hash.empty())expected_hash=init_hash;
     if(expected_hash!=init_hash)throw std::runtime_error("initial vector mismatch");
@@ -88,18 +95,27 @@ int main(int argc,char**argv) {try {
       for(int i=0;i<=pieces;++i)initial<<problem.waypoints(i,0)<<','<<problem.waypoints(i,1)<<','<<problem.waypoints(i,2)<<','<<(i<pieces?problem.durations[i]:0)<<'\n';
     }
     if(check&&rep==-1) {
-      Run::Objective objective{run.time,run.cost,{&run}};
-      auto result=SplineTrajectory::checkGradients(run.optimizer,x,objective);
-      gradient_error=result.relative_error;
-      std::cerr<<name<<" gradient relative error "<<gradient_error<<'\n';
-      if(!(gradient_error<1e-4))throw std::runtime_error("gradient check failed");
+      if (!run.optimizer.evaluate(x, g, costs))
+          throw std::runtime_error("invalid gradient check candidate");
+      const double tolerance = 1e-4 * std::max(1e-9, g.stableNorm());
+      const auto result = SplineTrajectory::checkGradients(run.optimizer, x, costs, 1e-6, tolerance);
+      gradient_error = result.relative_error;
+      std::cerr << name << " gradient relative error " << gradient_error << '\n';
+      if (!result || !(gradient_error < 1e-4))
+          throw std::runtime_error("gradient check failed");
     }
     lbfgs::lbfgs_parameter_t params;params.mem_size=64;params.past=3;params.delta=1e-6;
     params.g_epsilon=0;params.min_step=1e-32;params.max_iterations=max_iterations;
     run.query->reset();
     double objective=0;clock=Clock::now();
     int status=lbfgs::lbfgs_optimize(x,objective,Run::evaluate,nullptr,Run::progress,&run,params);
-    double optimize_ms=ms(clock);const auto profile_stats=run.query->stats;Run::evaluate(&run,x,g);
+    const double optimize_ms = ms(clock);
+    const auto profile_stats = run.query->stats;
+    if (!std::isfinite(Run::evaluate(&run, x, g)))
+        throw std::runtime_error("invalid accepted spline");
+    const auto energy = run.optimizer.energy();
+    if (!energy)
+        throw std::runtime_error("invalid accepted energy");
     const auto& trajectory=run.optimizer.polynomial();
     double optimization_sample_violation=0;
     for(int seg=0;seg<pieces;++seg) {
@@ -114,12 +130,13 @@ int main(int argc,char**argv) {try {
     int inverse_failures=0;
     std::ofstream csv;if(rep==0){csv.open(dir/(name+"_trajectory.csv"));csv<<"t,x,y,z,vx,vy,vz,ax,ay,az\n";csv<<std::setprecision(12);}
     Vec3 previous=trajectory.evaluate(0);std::vector<int> near;double t0=0;
+    auto sampler = trajectory.makeSampler<3>();
     // Audit >=4x optimization samples and <=5 ms time step; not a continuous certificate.
     for(int seg=0;seg<pieces;++seg) {
       double T=run.optimizer.parameters().durations[seg];int n=std::max(4*steps,int(std::ceil(T/.005)));
       for(int k=0;k<=n;++k) {
         double t=t0+T*k/n,u=(seg+double(k)/n)/pieces;
-        Vec3 p=trajectory.evaluate(t),v=trajectory.evaluate(t,1),a=trajectory.evaluate(t,2),j=trajectory.evaluate(t,3);
+        const auto [p, v, a, j] = sampler.evaluateDerivatives(t);
         length+=(p-previous).norm();previous=p;max_speed=std::max(max_speed,v.norm());max_acc=std::max(max_acc,a.norm());
         auto state=traj_opt_components::evaluateFlatnessPenaltyState(&flat,v,a,j);
         max_rate=std::max(max_rate,state.angular_rate.norm());
@@ -153,7 +170,7 @@ int main(int argc,char**argv) {try {
        <<",\"control_speed_violation_mps\":"<<run.bezier_cost.max_speed_violation
        <<",\"iterations\":"<<run.iterations<<",\"evaluations\":"<<run.evaluations<<",\"index_ms\":"<<index_ms<<",\"corridor_ms\":"<<generation_ms
        <<",\"prepare_ms\":"<<prepare_ms<<",\"optimize_ms\":"<<optimize_ms<<",\"objective\":"<<objective
-       <<",\"duration_s\":"<<duration<<",\"length_m\":"<<length<<",\"jerk_energy\":"<<run.optimizer.energy()<<",\"max_speed\":"<<max_speed<<",\"max_acceleration\":"<<max_acc
+       <<",\"duration_s\":"<<duration<<",\"length_m\":"<<length<<",\"jerk_energy\":"<<energy.value()<<",\"max_speed\":"<<max_speed<<",\"max_acceleration\":"<<max_acc
        <<",\"max_body_rate\":"<<max_rate<<",\"max_tilt\":"<<max_tilt<<",\"min_thrust\":"<<min_thrust<<",\"max_thrust\":"<<max_thrust
        <<",\"optimization_sample_violation_m\":"<<optimization_sample_violation<<",\"max_plane_error_m\":"<<max_plane<<",\"max_corridor_error_m\":"<<max_corridor<<",\"max_penetration_m\":"<<penetration
        <<",\"firi_disconnected_neighbors\":"<<disconnected<<",\"firi_empty_polys\":"<<empty_polys<<",\"firi_seed_outside_m\":"<<seed_outside

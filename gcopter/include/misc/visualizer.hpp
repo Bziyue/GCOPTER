@@ -5,6 +5,7 @@
 #include "TrajectoryOptComponents/SFCCommonTypes.hpp"
 #include "gcopter/geo_utils.hpp"
 #include "gcopter/quickhull.hpp"
+#include "misc/trajectory_sampling.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -116,44 +117,46 @@ public:
             routePub->publish(routeMarker);
         }
 
-        if (spline.isValid() && spline.numSegments() > 0)
+        if (!spline.isValid() || spline.numSegments() <= 0)
         {
-            const auto &knots = spline.breakpoints();
-            for (double knot : knots)
-            {
-                geometry_msgs::msg::Point point;
-                const auto waypoint = spline.evaluate(knot);
-                point.x = waypoint.x();
-                point.y = waypoint.y();
-                point.z = waypoint.z();
-                wayPointsMarker.points.push_back(point);
-            }
-
-            wayPointsPub->publish(wayPointsMarker);
+            return;
         }
-
-        if (spline.isValid() && spline.numSegments() > 0)
+        const gcopter::detail::TrajectorySampling sampling(spline.duration());
+        if (sampling.intervals == 0)
         {
-            const double T = 0.01;
-            const double t_start = spline.startTime();
-            const double t_end = spline.endTime();
-            Eigen::Vector3d lastX = spline.evaluate(t_start);
-            for (double t = t_start + T; t < t_end; t += T)
-            {
-                geometry_msgs::msg::Point point;
-                Eigen::Vector3d X = spline.evaluate(t);
-                point.x = lastX(0);
-                point.y = lastX(1);
-                point.z = lastX(2);
-                trajMarker.points.push_back(point);
-                point.x = X(0);
-                point.y = X(1);
-                point.z = X(2);
-                trajMarker.points.push_back(point);
-                lastX = X;
-            }
-            trajectoryPub->publish(trajMarker);
+            return;
         }
+        for (double knot : spline.breakpoints())
+        {
+            geometry_msgs::msg::Point point;
+            const auto waypoint = spline.evaluate(knot);
+            point.x = waypoint.x();
+            point.y = waypoint.y();
+            point.z = waypoint.z();
+            wayPointsMarker.points.push_back(point);
+        }
+        wayPointsPub->publish(wayPointsMarker);
+
+        const double t_start = spline.startTime();
+        const double t_end = spline.endTime();
+        auto sampler = spline.makeSampler<0>();
+        Eigen::Vector3d lastX = sampler.evaluate(t_start);
+        trajMarker.points.reserve(2 * sampling.intervals);
+        for (std::size_t i = 1; i <= sampling.intervals; ++i)
+        {
+            geometry_msgs::msg::Point point;
+            const Eigen::Vector3d X = sampler.evaluate(sampling.time(i, t_start, t_end));
+            point.x = lastX(0);
+            point.y = lastX(1);
+            point.z = lastX(2);
+            trajMarker.points.push_back(point);
+            point.x = X(0);
+            point.y = X(1);
+            point.z = X(2);
+            trajMarker.points.push_back(point);
+            lastX = X;
+        }
+        trajectoryPub->publish(trajMarker);
     }
 
     inline void visualizePolytope(const traj_opt_components::PolyhedraH &hPolys)

@@ -6,7 +6,6 @@
 #include "TrajectoryOptAdapters/GcopterPenaltyIntegralCostAdapter.hpp"
 #include "TrajectoryOptAdapters/BezierPenaltyCost.hpp"
 #include "TrajectoryOptComponents/SFCCommonTypes.hpp"
-#include "TrajectoryOptComponents/LinearTimeCost.hpp"
 #include "TrajectoryOptComponents/PolytopeSpatialMap.hpp"
 #include "gcopter/flatness.hpp"
 #include "gcopter/geo_utils.hpp"
@@ -21,7 +20,6 @@
 
 namespace gcopter
 {
-    using traj_opt_components::LinearTimeCost;
     using traj_opt_components::PolyhedraH;
     using traj_opt_components::PolyhedraV;
     using traj_opt_components::PolyhedronH;
@@ -44,7 +42,6 @@ namespace gcopter
     private:
         OptimizerType optimizer_;
         traj_opt_components::PolytopeSpatialMap spatial_map_;
-        LinearTimeCost time_cost_;
         PenaltyIntegralCost integral_cost_;
         using BezierCost = traj_opt_adapters::BezierPenaltyCost<SplineType, traj_opt_adapters::SegmentPolytopePenalty>;
         BezierCost bezier_cost_;
@@ -284,50 +281,30 @@ namespace gcopter
             }
         }
 
-        void applyNormPenalty(const Eigen::VectorXd &x,
-                              Eigen::Ref<Eigen::VectorXd> grad,
-                              double &cost) const
-        {
-            if (pieceN_ <= 1)
-                return;
-
-            int offset = pieceN_;
-            const int inner_count = pieceN_ - 1;
-            for (int i = 0; i < inner_count; ++i)
-            {
-                const int k = vPolytopes_[vPolyIdx_(i)].cols();
-                Eigen::Map<const Eigen::VectorXd> q(x.data() + offset, k);
-                Eigen::Map<Eigen::VectorXd> gradQ(grad.data() + offset, k);
-
-                const double sqrNormQ = q.squaredNorm();
-                const double sqrNormViolation = sqrNormQ - 1.0;
-                if (sqrNormViolation > 0.0)
-                {
-                    double c = sqrNormViolation * sqrNormViolation;
-                    const double dc = 3.0 * c;
-                    c *= sqrNormViolation;
-                    cost += c;
-                    gradQ += dc * 2.0 * q;
-                }
-
-                offset += k;
-            }
-        }
-
+        /** @brief 直接按优化器公布的航点切片累加单位球外惩罚。 */
         struct DomainCost
         {
-            const SplineSFCOptimizer *owner;
             double operator()(const SplineTrajectory::DecisionView &state,
                               Eigen::Ref<Eigen::VectorXd> gradient) const
             {
-                double cost = 0;
-                owner->applyNormPenalty(state.variables, gradient, cost);
+                double cost = 0.0;
+                for (const auto &point : state.layout.waypoints)
+                {
+                    const auto q = state.variables.segment(point.offset, point.dof);
+                    const double excess = q.squaredNorm() - 1.0;
+                    if (excess > 0.0)
+                    {
+                        const double square = excess * excess;
+                        cost += square * excess;
+                        gradient.segment(point.offset, point.dof) += 6.0 * square * q;
+                    }
+                }
                 return cost;
             }
         };
+
         struct Objective
         {
-            LinearTimeCost &duration;
             PenaltyIntegralCost &integral;
             BezierCost &coefficient;
             DomainCost decision;
@@ -336,8 +313,8 @@ namespace gcopter
         static double costFunctional(void *ptr, const Eigen::VectorXd &x, Eigen::VectorXd &g)
         {
             auto &self = *static_cast<SplineSFCOptimizer *>(ptr);
-            Objective objective{self.time_cost_, self.integral_cost_, self.bezier_cost_, {&self}};
-            return self.optimizer_.costAndGradient(x, g, objective);
+            Objective objective{self.integral_cost_, self.bezier_cost_, {}};
+            return self.optimizer_.evaluate(x, g, objective).cost;
         }
 
     public:
@@ -407,44 +384,34 @@ namespace gcopter
             SplineTrajectory::OptimizerOptions config;
             config.energy_weight = 1.0;
             config.integration_steps = integralRes_;
-            typename SplineType::CoefficientMatrix waypoints(pieceN_ + 1, 3);
-            waypoints.row(0) = headPVA_.col(0).transpose();
+            config.duration_weight = timeWeight;
+            SplineTrajectory::SplineInput<3> problem;
+            problem.waypoints.resize(pieceN_ + 1, 3);
+            problem.waypoints.row(0) = headPVA_.col(0).transpose();
+            problem.waypoints.row(pieceN_) = tailPVA_.col(0).transpose();
 
             Eigen::Matrix3Xd innerPoints;
             Eigen::VectorXd timeAlloc;
             setInitial(shortPath_, allocSpeed_, pieceIdx_, innerPoints, timeAlloc);
-            for (int i = 0; i < innerPoints.cols(); ++i)
-            {
-                waypoints.row(i + 1) = innerPoints.col(i).transpose();
-            }
-            waypoints.row(pieceN_) = tailPVA_.col(0).transpose();
-
-            SplineTrajectory::BoundaryConditions<3> bc;
-            bc.start_velocity = headPVA_.col(1);
-            bc.start_acceleration = headPVA_.col(2);
-            bc.end_velocity = tailPVA_.col(1);
-            bc.end_acceleration = tailPVA_.col(2);
-
-            typename OptimizerType::Problem problem;
+            problem.waypoints.middleRows(1, pieceN_ - 1) = innerPoints.transpose();
             problem.durations.assign(timeAlloc.data(), timeAlloc.data() + timeAlloc.size());
-            problem.waypoints = waypoints;
-            problem.start_time = 0.0;
-            problem.boundary = bc;
-            if (!optimizer_.prepare(problem, config))
-            {
-                return false;
-            }
+            problem.boundary.start.v = headPVA_.col(1);
+            problem.boundary.start.a = headPVA_.col(2);
+            problem.boundary.end.v = tailPVA_.col(1);
+            problem.boundary.end.a = tailPVA_.col(2);
 
-            time_cost_.weight = timeWeight;
             flatmap_.reset(physicalPm_(0), physicalPm_(1), physicalPm_(2),
                            physicalPm_(3), physicalPm_(4), physicalPm_(5));
             integral_cost_.reset(&hPolytopes_, &hPolyIdx_, smoothEps_, magnitudeBd_, penaltyWt_, &flatmap_);
             // 位置与速度转到控制点阶段；平坦性约束仍由积分阶段计算。
             integral_cost_.penalty_weights.head<2>().setZero();
             bezier_cost_.position = {&hPolytopes_, &hPolyIdx_, smoothEps_, penaltyWt_(0)};
-            bezier_cost_.configure(pieceN_, bezierSubdivisionDepth, magnitudeBd_(0), penaltyWt_(1), smoothEps_);
-
-            return true;
+            if (!bezier_cost_.prepare(pieceN_, bezierSubdivisionDepth, magnitudeBd_(0), penaltyWt_(1), smoothEps_))
+            {
+                return false;
+            }
+            Objective objective{integral_cost_, bezier_cost_, {}};
+            return bool(optimizer_.prepare(problem, config, objective));
         }
 
         /** @brief Optimize a prepared problem; failure clears the output polynomial. */
@@ -456,13 +423,26 @@ namespace gcopter
             lbfgs_params_.min_step = 1e-32;
             lbfgs_params_.g_epsilon = 0;
             lbfgs_params_.delta = relCostTol;
-            Objective objective{time_cost_, integral_cost_, bezier_cost_, {this}};
+            Objective objective{integral_cost_, bezier_cost_, {}};
             const char *check = std::getenv("GCOPTER_GRAD_CHECK");
             if (check && std::string(check) == "1")
             {
-                const auto result = SplineTrajectory::checkGradients(optimizer_, x, objective);
+                // 检查器按绝对范数判定，先用基点梯度换算相对容差，避免大罚权放大单位尺度。
+                Eigen::VectorXd gradient(x.size());
+                if (!optimizer_.evaluate(x, gradient, objective))
+                {
+                    polynomial = Polynomial{};
+                    return INFINITY;
+                }
+                const double tolerance = std::max(1e-4, 1e-6 * gradient.stableNorm());
+                const auto result = SplineTrajectory::checkGradients(optimizer_, x, objective, 1e-6, tolerance);
                 std::cerr << "[GradCheck] relative error: " << result.relative_error
                           << ", absolute error: " << result.error_norm << std::endl;
+                if (!result)
+                {
+                    polynomial = Polynomial{};
+                    return INFINITY;
+                }
             }
             double cost = 0;
             const int status = lbfgs::lbfgs_optimize(x, cost, costFunctional, nullptr, nullptr, this, lbfgs_params_);
@@ -472,8 +452,12 @@ namespace gcopter
                 std::cerr << "Optimization Failed: " << lbfgs::lbfgs_strerror(status) << std::endl;
                 return INFINITY;
             }
-            // Synchronize the accepted vector before publishing an owning polynomial.
-            if (!optimizer_.updateAccepted(x)) { polynomial = Polynomial{}; return INFINITY; }
+            // 线搜索最后一次试探可能被拒绝，发布前按接受点同步。
+            if (!optimizer_.update(x))
+            {
+                polynomial = Polynomial{};
+                return INFINITY;
+            }
             polynomial = optimizer_.copyPolynomial();
             return cost;
         }

@@ -7,7 +7,7 @@
 #include "SplineTrajectory/SplineTrajectory.hpp"
 #include "TrajectoryOptAdapters/GcopterPenaltyIntegralCostAdapter.hpp"
 #include "TrajectoryOptAdapters/BezierPenaltyCost.hpp"
-#include "TrajectoryOptComponents/LinearTimeCost.hpp"
+#include <stdexcept>
 #include <cstdint>
 #include <cstring>
 #include "sweep_query.hpp"
@@ -40,8 +40,8 @@ struct Cost {
   double positionWeight() const {return weight*(bezier&&ellipse&&keep_tube_integral?0.5:1.0);}
   static constexpr int kDerivativeOrder = 3;
   double operator()(const SplineTrajectory::IntegralPointInfo& point,
-      const SplineTrajectory::SampleState<3>& state,
-      SplineTrajectory::SampleGradient<3>& partial) const {
+      const SplineTrajectory::IntegralState<3>& state,
+      SplineTrajectory::IntegralGradient<3>& partial) const {
     auto& stats=query->stats;
     tube_query::Timer integral_timer(stats.enabled,stats.integral_ms);
     double cost;{tube_query::Timer dynamics_timer(stats.enabled,stats.dynamics_ms);cost=dynamics(point,state,partial);}
@@ -65,8 +65,10 @@ struct ControlPosition {
   // 一次初始化固定片→凸区域关联，禁止每个控制点各自选择不同多面体。
   void assign(const Spline::Polynomial& polynomial,int depth) {
     if(cost->ellipse)return;
-    auto hull=SplineTrajectory::ConvexHullWorkspace<3>::fromPPoly(
-        polynomial,SplineTrajectory::ConvexHullBasis::Bezier,0,depth);
+    SplineTrajectory::ConvexHullWorkspace<3> hull;
+    hull.update(polynomial, {SplineTrajectory::Deriv::Pos, depth});
+    if (!hull.isValid())
+        throw std::runtime_error("invalid position hull topology");
     leaf_poly.resize(hull.numPieces());
     for(int piece=0;piece<hull.numPieces();++piece) {
       double best=std::numeric_limits<double>::infinity();int chosen=0;
@@ -103,24 +105,30 @@ struct Run {
   Opt optimizer;
   std::unique_ptr<BenchmarkTubeQuery> query;
 
-  traj_opt_components::LinearTimeCost time{20};
   Cost cost;
   traj_opt_adapters::BezierPenaltyCost<Spline,ControlPosition> bezier_cost;
   struct Coefficient {
     Run* run;
-    double operator()(const SplineTrajectory::ParameterView<Spline>& p,SplineTrajectory::CoefficientGradient<Spline>& g) {
-      auto& stats=run->query->stats;
-      tube_query::Timer timer(stats.enabled,stats.coefficient_ms);
-      return run->cost.bezier?run->bezier_cost(p,g):0;
+    SplineTrajectory::EvaluationResult operator()(const SplineTrajectory::ParameterView<Spline>& p,
+                                                  SplineTrajectory::CoefficientGradientView<Spline>& g) {
+        auto& stats = run->query->stats;
+        tube_query::Timer timer(stats.enabled, stats.coefficient_ms);
+        if (run->cost.bezier) {
+            return run->bezier_cost(p, g);
+        }
+        return {0.0, SplineTrajectory::Status::success()};
     }
   };
-  struct Objective { traj_opt_components::LinearTimeCost& duration; Cost& integral; Coefficient coefficient; };
+  struct Objective {
+    Cost& integral;
+    Coefficient coefficient;
+  };
   std::function<bool()> cancelled;
   int evaluations=0,iterations=0;
   static double evaluate(void* ptr,const Eigen::VectorXd& x,Eigen::VectorXd& g) {
     auto& r=*static_cast<Run*>(ptr); ++r.evaluations;
     tube_query::Timer timer(r.query->stats.enabled,r.query->stats.objective_ms);
-    Objective objective{r.time,r.cost,{&r}};
+    Objective objective{r.cost,{&r}};
     auto value=r.optimizer.evaluate(x,g,objective);
     return value.cost;
   }

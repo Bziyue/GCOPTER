@@ -45,12 +45,12 @@ double denseMaximum(const Corridor& corridor, const SplineInitResult<Order>& res
 template <int Order>
 void checkBoundary(const Corridor& corridor) {
     Boundary bc;
-    bc.start_velocity = {0.6, 0.5, 0.2};
-    bc.end_velocity = {0.4, -0.1, 0.3};
-    bc.start_acceleration = {0.05, 0.02, -0.04};
-    bc.end_acceleration = {-0.08, 0.13, 0.01};
-    bc.start_jerk = {-0.2, 0.12, 0.01};
-    bc.end_jerk = {0.05, 0.15, 0.11};
+    bc.start.v = {0.6, 0.5, 0.2};
+    bc.end.v = {0.4, -0.1, 0.3};
+    bc.start.a = {0.05, 0.02, -0.04};
+    bc.end.a = {-0.08, 0.13, 0.01};
+    bc.start.j = {-0.2, 0.12, 0.01};
+    bc.end.j = {0.05, 0.15, 0.11};
     SplineInitOptions options;
     options.safety_margin = 0.03;
     const auto r = initializeSpline<Order>(corridor, bc, options);
@@ -69,15 +69,15 @@ void checkBoundary(const Corridor& corridor) {
     }
     const double end = r.spline.endTime();
     assert((poly.evaluate(end) - r.waypoints.back()).norm() < 1e-10);
-    assert((poly.evaluate(0, 1) - bc.start_velocity).norm() < 1e-10);
-    assert((poly.evaluate(end, 1) - bc.end_velocity).norm() < 1e-10);
+    assert((poly.evaluate(0, 1) - bc.start.v).norm() < 1e-10);
+    assert((poly.evaluate(end, 1) - bc.end.v).norm() < 1e-10);
     if constexpr (Order >= 5) {
-        assert((poly.evaluate(0, 2) - bc.start_acceleration).norm() < 1e-9);
-        assert((poly.evaluate(end, 2) - bc.end_acceleration).norm() < 1e-9);
+        assert((poly.evaluate(0, 2) - bc.start.a).norm() < 1e-9);
+        assert((poly.evaluate(end, 2) - bc.end.a).norm() < 1e-9);
     }
     if constexpr (Order == 7) {
-        assert((poly.evaluate(0, 3) - bc.start_jerk).norm() < 1e-8);
-        assert((poly.evaluate(end, 3) - bc.end_jerk).norm() < 1e-8);
+        assert((poly.evaluate(0, 3) - bc.start.j).norm() < 1e-8);
+        assert((poly.evaluate(end, 3) - bc.end.j).norm() < 1e-8);
     }
 }
 
@@ -163,7 +163,7 @@ void checkPartition() {
 void checkRefinement() {
     const auto corridor = makeCorridor({{0, 0, 0}, {4, 0, 0}, {4, 4, 0}}, 0.2);
     Boundary bc;
-    bc.start_velocity = {0, 2, 0};
+    bc.start.v = {0, 2, 0};
     SplineInitOptions options;
     options.max_refinement_rounds = 0;
     const auto initial = initializeSpline<5>(corridor, bc, options);
@@ -180,7 +180,7 @@ void checkRefinement() {
     options.max_refinement_rounds = 4;
     const auto capped = initializeSpline<5>(corridor, bc, options);
     assert(capped && !capped.feasible && capped.durations.size() == options.max_segments);
-    bc.start_velocity = {0, 20, 0};
+    bc.start.v = {0, 20, 0};
     options = {};
     options.max_refinement_rounds = 1;
     const auto extreme = initializeSpline<7>(corridor, bc, options);
@@ -191,7 +191,7 @@ void checkRefinement() {
     const auto bend = makeCorridor({{0, 0, 0}, {4, 0, 0}, {4, 4, 0}}, 0.5);
     options.check_samples_per_segment = 2;
     options.max_refinement_rounds = 0;
-    bc.start_velocity = {0, 1.98, 0};
+    bc.start.v = {0, 1.98, 0};
     const auto coarse = initializeSpline<7>(bend, bc, options);
     assert(coarse && !coarse.feasible && coarse.max_phi > 0 && denseMaximum(bend, coarse) > 0);
     options.max_refinement_rounds = 4;
@@ -213,11 +213,12 @@ void checkFixedTime() {
     assert(stationary.spline.duration() == 2 * end);
 
     Boundary bc;
-    bc.start_velocity.x() = 1.5;
+    bc.start.v.x() = 1.5;
     const auto moving = initializeSpline<3>(line, bc, options);
     assert(moving && moving.feasible && moving.durations.size() == 2);
     const double start = (1.0 / 3) * 1.375;
-    const SplineOfOrder<3> initial({start, end}, moving.spline.waypoints(), 0.0, bc);
+    SplineOfOrder<3> initial;
+    assert(initial.update({start, end}, moving.spline.waypoints(), 0.0, bc));
     assert(moving.spline.energy() < initial.energy());
     assert(std::accumulate(moving.durations.begin(), moving.durations.end(), 0.0) == start + end);
     assert(moving.spline.duration() == initial.duration());
@@ -236,7 +237,7 @@ void checkLimits() {
         assert(initializeSpline<7>(line, {}, options).status == Status::NumericalFailure);
     }
     Boundary bc;
-    bc.start_velocity.x() = 1e30;
+    bc.start.v.x() = 1e30;
     assert(initializeSpline<5>(line, bc).status == Status::NumericalFailure);
     // 时间幂仍可表示，但七阶末端导数相消后已无法分辨静止约束。
     options.nominal_speed = 3e6;
@@ -338,7 +339,7 @@ void checkEdges() {
     assert(buildCenteredPath(c, options.centering).status == Status::Timeout);
     assert(initializeSpline<3>(c, {}, options).status == Status::Timeout);
     Boundary invalid;
-    invalid.start_velocity.z() = std::numeric_limits<double>::quiet_NaN();
+    invalid.start.v.z() = std::numeric_limits<double>::quiet_NaN();
     assert(initializeSpline<5>(c, invalid).status == Status::InvalidInput);
     const auto short_path = initializeSpline<7>(makeCorridor({{0, 0, 0}, {1e-5, 0, 0}}));
     assert(short_path && short_path.feasible && short_path.durations.size() == 1);
@@ -349,7 +350,6 @@ void checkEdges() {
     assert(back.waypoints.front() == back.waypoints.back() && back.waypoints[1].x() > 0);
 }
 
-using Basis = SplineTrajectory::ConvexHullBasis;
 using Polynomial = SplineTrajectory::PPolyND<3>;
 
 /** @brief 生成任意次数的三维幂基单段，起始时刻特意取非零。 @param rows 升幂系数。 @return 时长一秒的多项式。 */
@@ -358,7 +358,7 @@ Polynomial curve(const Path& rows) {
     for (std::size_t i = 0; i < rows.size(); ++i) {
         coefficients.row(i) = rows[i].transpose();
     }
-    return Polynomial({2, 3}, coefficients, static_cast<int>(rows.size()));
+    return Polynomial::create({2, 3}, coefficients, static_cast<int>(rows.size()));
 }
 
 /**
@@ -400,42 +400,19 @@ void checkLeaves(const Corridor& c, const auto& poly, const SplineHullCertResult
 template <int Order>
 void checkOrders() {
     const auto c = makeCorridor({{0, 0, 0}, {2, 0, 0}});
-    for (const auto basis : {Basis::Bezier, Basis::MINVO}) {
-        SplineInitOptions options;
-        options.hull.basis = basis;
-        options.safety_margin = 0.1;
-        const auto r = initializeSpline<Order>(c, {}, options);
-        assert(r && r.feasible && r.field_certified && r.polytope_certified);
-        assert(r.certified_pieces == 1 && r.max_subdivision_depth == 0);
-        assert(r.max_phi <= r.max_phi_bound && r.max_phi_bound <= -options.safety_margin);
-        assert(denseMaximum(c, r) <= r.max_phi_bound);
-        options.hull.safety_margin = options.safety_margin;
-        const auto cert = certifySplineHull(c, r.spline, options.hull);
-        checkLeaves(c, r.spline.polynomial(), cert, options.safety_margin);
-        assert(cert.max_phi_bound == r.max_phi_bound);
-        const auto direct = certifySplineHull(c, r.spline.polynomial(), options.hull);
-        assert(direct && direct.max_phi_bound == cert.max_phi_bound);
-    }
-}
-
-/** @brief 检查 MINVO 数值负权、单位和误差与转换余量，覆盖整个 0 到 7 阶表。 */
-void checkMinvo() {
-    for (int degree = 0; degree <= 7; ++degree) {
-        const auto& map = detail::hull::minvoMap(degree);
-        assert(map.inflation > 0 && map.inflation < 1e-5);
-        const Eigen::MatrixXd inverse = map.matrix.inverse();
-        for (int j = 0; j <= 1024; ++j) {
-            const double t = j / 1024.0;
-            Eigen::MatrixXd weights = inverse;
-            for (int k = degree; k > 0; --k) {
-                for (int i = 0; i < k; ++i) {
-                    weights.row(i) = ((1 - t) * weights.row(i) + t * weights.row(i + 1)).eval();
-                }
-            }
-            assert(weights.row(0).minCoeff() >= -map.negative);
-            assert(std::abs(weights.row(0).sum() - 1) <= map.unity);
-        }
-    }
+    SplineInitOptions options;
+    options.safety_margin = 0.1;
+    const auto r = initializeSpline<Order>(c, {}, options);
+    assert(r && r.feasible && r.field_certified && r.polytope_certified);
+    assert(r.certified_pieces == 1 && r.max_subdivision_depth == 0);
+    assert(r.max_phi <= r.max_phi_bound && r.max_phi_bound <= -options.safety_margin);
+    assert(denseMaximum(c, r) <= r.max_phi_bound);
+    options.hull.safety_margin = options.safety_margin;
+    const auto cert = certifySplineHull(c, r.spline, options.hull);
+    checkLeaves(c, r.spline.polynomial(), cert, options.safety_margin);
+    assert(cert.max_phi_bound == r.max_phi_bound);
+    const auto direct = certifySplineHull(c, r.spline.polynomial(), options.hull);
+    assert(direct && direct.max_phi_bound == cert.max_phi_bound);
 }
 
 /** @brief 跨单元直线需要细分；重叠区域的窄段只有全局球界能证明场深度。 */
@@ -448,29 +425,28 @@ void checkSeams() {
     assert(c.query(center).value < 0);
     assert(c.repairField(0, center).value > 0 && c.repairField(1, center).value > 0);
     const auto bridge = curve({center, {0.0001, 0, 0}});
-    for (const auto basis : {Basis::Bezier, Basis::MINVO}) {
-        SplineHullCertOptions options;
-        options.basis = basis;
-        const auto cert = certifySplineHull(c, line, options);
-        checkLeaves(c, line, cert, 0);
-        assert(cert.max_subdivision_depth > 0 && cert.pieces.size() >= 2);
-        checkLeaves(c, curved, certifySplineHull(c, curved, options), 0);
-        const auto ball = certifySplineHull(c, bridge, options);
-        checkLeaves(c, bridge, ball, 0);
-        assert(ball.pieces.front().used_ball);
-        options.safety_margin = 0.1;
-        const auto shallow = certifySplineHull(c, bridge, options);
-        assert(!shallow && shallow.polytope_certified && !shallow.field_certified && shallow.observed_violation);
-        options.safety_margin = 0;
-        options.max_subdivision_depth = 0;
-        const auto unknown = certifySplineHull(c, line, options);
-        assert(!unknown && !unknown.observed_violation && unknown.status == Status::VerificationFailed);
-        options.max_subdivision_depth = 12;
-        options.max_leaves = 1;
-        assert(certifySplineHull(c, line, options).status == Status::Capacity);
-        options.budget_ms = 1e-12;
-        assert(certifySplineHull(c, line, options).status == Status::Timeout);
-    }
+    SplineHullCertOptions options;
+    const auto cert = certifySplineHull(c, line, options);
+    checkLeaves(c, line, cert, 0);
+    const auto partial = SplineTrajectory::PPolyND<3, 8>::copyOf(line);
+    checkLeaves(c, line, certifySplineHull(c, partial, options), 0);
+    assert(cert.max_subdivision_depth > 0 && cert.pieces.size() >= 2);
+    checkLeaves(c, curved, certifySplineHull(c, curved, options), 0);
+    const auto ball = certifySplineHull(c, bridge, options);
+    checkLeaves(c, bridge, ball, 0);
+    assert(ball.pieces.front().used_ball);
+    options.safety_margin = 0.1;
+    const auto shallow = certifySplineHull(c, bridge, options);
+    assert(!shallow && shallow.polytope_certified && !shallow.field_certified && shallow.observed_violation);
+    options.safety_margin = 0;
+    options.max_subdivision_depth = 0;
+    const auto unknown = certifySplineHull(c, line, options);
+    assert(!unknown && !unknown.observed_violation && unknown.status == Status::VerificationFailed);
+    options.max_subdivision_depth = 12;
+    options.max_leaves = 1;
+    assert(certifySplineHull(c, line, options).status == Status::Capacity);
+    options.budget_ms = 1e-12;
+    assert(certifySplineHull(c, line, options).status == Status::Timeout);
     SplineHullCertOptions bad;
     bad.max_subdivision_depth = -1;
     assert(certifySplineHull(c, line, bad).status == Status::InvalidInput);
@@ -484,9 +460,10 @@ void checkSeams() {
     coefficients.back().x() = 0.1;
     const auto wide = curve(coefficients);
     checkLeaves(c, wide, certifySplineHull(c, wide), 0);
-    bad = {};
-    bad.basis = Basis::MINVO;
-    assert(certifySplineHull(c, higher, bad).status == Status::InvalidInput);
+    // 上游返回空矩阵时不得访问其元素，超大阶数也不能申请平方规模的工作区。
+    assert(detail::hull::Workspace::powerToControlMatrix(std::numeric_limits<int>::max()).size() == 0);
+    coefficients.resize(200000, Vec3::Zero());
+    assert(certifySplineHull(c, curve(coefficients)).status == Status::Capacity);
 }
 
 /** @brief 端点安全但中间切过凹角，或仅在四分之一处越界，均不得授予证书。 */
@@ -495,24 +472,20 @@ void checkViolations() {
     const auto diagonal = curve({{0, 0, 0}, {4, 4, 0}, Vec3::Zero(), Vec3::Zero()});
     const auto box = makeCorridor({{-1, 0, 0}, {1, 0, 0}}, 1);
     const auto spike = curve({{0, 0, 0}, {0, 24, 0}, {0, -72, 0}, {0, 48, 0}});
-    for (const auto basis : {Basis::Bezier, Basis::MINVO}) {
-        SplineHullCertOptions options;
-        options.basis = basis;
-        assert(bend.contains(diagonal.evaluate(2)) && bend.contains(diagonal.evaluate(3)));
-        const auto corner = certifySplineHull(bend, diagonal, options);
-        assert(!corner && corner.observed_violation && corner.max_sampled_phi > 0);
-        assert(corner.max_subdivision_depth == 0 && !corner.polytope_certified);
-        assert(box.contains(spike.evaluate(2)) && box.contains(spike.evaluate(2.5)) && box.contains(spike.evaluate(3)));
-        const auto hidden = certifySplineHull(box, spike, options);
-        assert(!hidden && hidden.observed_violation && hidden.max_subdivision_depth == 1);
-        SplineInitOptions init;
-        init.hull.basis = basis;
-        Boundary boundary;
-        boundary.start_velocity.y() = 2;
-        const auto recovered = initializeSpline<5>(bend, boundary, init);
-        assert(recovered && recovered.feasible && recovered.refinement_rounds > 0);
-        checkLeaves(bend, recovered.spline.polynomial(), certifySplineHull(bend, recovered.spline, options), 0);
-    }
+    SplineHullCertOptions options;
+    assert(bend.contains(diagonal.evaluate(2)) && bend.contains(diagonal.evaluate(3)));
+    const auto corner = certifySplineHull(bend, diagonal, options);
+    assert(!corner && corner.observed_violation && corner.max_sampled_phi > 0);
+    assert(corner.max_subdivision_depth == 0 && !corner.polytope_certified);
+    assert(box.contains(spike.evaluate(2)) && box.contains(spike.evaluate(2.5)) && box.contains(spike.evaluate(3)));
+    const auto hidden = certifySplineHull(box, spike, options);
+    assert(!hidden && hidden.observed_violation && hidden.max_subdivision_depth == 1);
+    SplineInitOptions init;
+    Boundary boundary;
+    boundary.start.v.y() = 2;
+    const auto recovered = initializeSpline<5>(bend, boundary, init);
+    assert(recovered && recovered.feasible && recovered.refinement_rounds > 0);
+    checkLeaves(bend, recovered.spline.polynomial(), certifySplineHull(bend, recovered.spline, options), 0);
 }
 
 /** @brief 高坐标下正确处理平移后的控制点及邻近障碍分离面，错误提示编号不影响查询。 */
@@ -526,12 +499,9 @@ void checkLargeHull() {
     assert(g && audit(g.corridor, obstacles, bounds, options));
     const auto line = curve({o - Vec3::UnitX(), {2, 0, 0}, Vec3::Zero(), Vec3::Zero()});
     const auto outside = curve({o + Vec3(0, 1, 1)});
-    for (auto basis : {Basis::Bezier, Basis::MINVO}) {
-        SplineHullCertOptions cert;
-        cert.basis = basis;
-        checkLeaves(g.corridor, line, certifySplineHull(g.corridor, line, cert), 0);
-        assert(!certifySplineHull(g.corridor, outside, cert));
-    }
+    SplineHullCertOptions cert;
+    checkLeaves(g.corridor, line, certifySplineHull(g.corridor, line, cert), 0);
+    assert(!certifySplineHull(g.corridor, outside, cert));
     const auto c = makeCorridor({{-6, 0, 0}, {0, 0, 0}, {0, 7, 0}, {6, 7, 0}}, 1);
     for (int initial : {-1, 0, 1, 2, 999}) {
         int hint = initial;
@@ -562,7 +532,7 @@ void checkWideFieldBounds() {
     // Horner 与控制点转换的加法次序不同，端点恰落在大框面距离的舍入分界处。
     Polynomial::CoefficientMatrix rows = Polynomial::CoefficientMatrix::Zero(4, 3);
     rows.col(0) << 0.59999999534338722, -0.4, -0.1, -0.1;
-    const Polynomial p({0, 1}, rows, 4);
+    const auto p = Polynomial::create({0, 1}, rows, 4);
     const double ulp = x.x() - std::nextafter(x.x(), -detail::infinity);
     const Bounds world{{x.x() - 0.2520001 - 2 * ulp, -4e7, -4e7}, Vec3::Constant(4e7)};
     for (std::size_t count : {1, 2}) {
@@ -573,14 +543,11 @@ void checkWideFieldBounds() {
         const auto g = Generator(options).generate({x, Vec3::Zero()}, ObstacleMap::fromPoints({}), world);
         assert(g && g.corridor.cellCount() == count && g.corridor.cells()[0].cap_width == ulp);
         const double endpoint = g.corridor.query(p.evaluate(1)).value;
-        for (auto basis : {Basis::Bezier, Basis::MINVO}) {
-            SplineHullCertOptions proof;
-            proof.basis = basis;
-            const auto cert = certifySplineHull(g.corridor, p, proof);
-            assert(cert && endpoint <= cert.max_phi_bound);
-            proof.safety_margin = std::nextafter(-endpoint, detail::infinity);
-            assert(!certifySplineHull(g.corridor, p, proof));
-        }
+        SplineHullCertOptions proof;
+        const auto cert = certifySplineHull(g.corridor, p, proof);
+        assert(cert && endpoint <= cert.max_phi_bound);
+        proof.safety_margin = std::nextafter(-endpoint, detail::infinity);
+        assert(!certifySplineHull(g.corridor, p, proof));
     }
 }
 
@@ -589,7 +556,7 @@ void checkHornerOverflow() {
     const auto c = makeCorridor({{-1, 0, 0}, {1, 0, 0}});
     Polynomial::CoefficientMatrix rows = Polynomial::CoefficientMatrix::Zero(308, 3);
     rows.bottomRows(3).col(1).setConstant(1.78e308);
-    const Polynomial p({0, 0.1}, rows, 308);
+    const auto p = Polynomial::create({0, 0.1}, rows, 308);
     assert(p.isValid() && !p.evaluate(0.05).allFinite());
     const auto cert = certifySplineHull(c, p);
     assert(cert.status == Status::NumericalFailure && !cert.message.empty());
@@ -653,7 +620,7 @@ void checkPartialProof() {
         if (status == Status::NumericalFailure) {
             rows(7, 0) = 1.78e308;
         }
-        const Polynomial p({0, 1, 2}, rows, 4);
+        const auto p = Polynomial::create({0, 1, 2}, rows, 4);
         const auto cert = certifySplineHull(c, p, options);
         assert(cert.status == status && cert.observed_violation && cert.max_sampled_phi > 0);
         assert(!cert.message.empty() && !cert.polytope_certified && !cert.field_certified);
@@ -669,7 +636,7 @@ void checkPartialProof() {
     rows(5, 0) = 10;
     options.safety_margin = 0.2;
     options.max_leaves = 4;
-    const Polynomial both({0, 1, 2}, rows, 4);
+    const auto both = Polynomial::create({0, 1, 2}, rows, 4);
     const auto exhausted = certifySplineHull(c, both, options);
     assert(exhausted.status == Status::Capacity && exhausted.observed_violation);
     options.max_leaves = 5;
@@ -700,7 +667,7 @@ void checkWitnessRounding() {
 void checkFailedPeak() {
     const auto line = makeCorridor({{0, 0, 0}, {1, 0, 0}}, 1);
     Boundary bc;
-    bc.start_velocity.y() = 13;
+    bc.start.v.y() = 13;
     SplineInitOptions options;
     options.check_samples_per_segment = 2;
     options.max_refinement_rounds = 0;
@@ -798,7 +765,6 @@ int main() {
     checkOrders<3>();
     checkOrders<5>();
     checkOrders<7>();
-    checkMinvo();
     checkSeams();
     checkViolations();
     checkLargeHull();

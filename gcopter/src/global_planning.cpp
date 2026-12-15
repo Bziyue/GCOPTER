@@ -287,11 +287,7 @@ public:
                 Eigen::Vector4d quat;
                 Eigen::Vector3d omg;
 
-                const auto &ppoly = traj;
-                const Eigen::Vector3d vel = ppoly.evaluate(delta, SplineTrajectory::Deriv::Vel);
-                const Eigen::Vector3d acc = ppoly.evaluate(delta, SplineTrajectory::Deriv::Acc);
-                const Eigen::Vector3d jer = ppoly.evaluate(delta, SplineTrajectory::Deriv::Jerk);
-                const Eigen::Vector3d pos = ppoly.evaluate(delta, SplineTrajectory::Deriv::Pos);
+                const auto [pos, vel, acc, jer] = traj.evaluateDerivatives<3>(traj.startTime() + delta);
 
                 flatmap.forward(vel,
                                 acc,

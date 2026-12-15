@@ -19,7 +19,7 @@ int main() {
     const auto jet = result.corridor.query({-2, -3, 0});
     std::cout << "field = " << jet.value << ", gradient = " << jet.gradient.transpose() << '\n';
     SplineTrajectory::BoundaryConditions<3> boundary;
-    boundary.start_velocity = {0.5, 0, 0};
+    boundary.start.v = {0.5, 0, 0};
     SplineInitOptions init;
     init.nominal_speed = 3.0;
     init.safety_margin = 0.02;
@@ -35,15 +35,14 @@ int main() {
         std::cerr << initial.message << '\n';
         return 4;
     }
-    // 优化器修改样条后可以独立重新认证。这里用另一种基函数交叉验证。
+    // 优化器修改样条后可以独立重新认证。这里复核分段多项式的连续上界。
     SplineHullCertOptions proof;
     proof.safety_margin = init.safety_margin;
-    proof.basis = SplineTrajectory::ConvexHullBasis::MINVO;
     const auto cert = certifySplineHull(result.corridor, initial.spline, proof);
     if (!cert) {
         std::cerr << cert.message << '\n';
         return 5;
     }
-    std::cout << "MINVO leaves = " << cert.pieces.size() << ", depth = " << cert.max_subdivision_depth << '\n';
+    std::cout << "Bezier leaves = " << cert.pieces.size() << ", depth = " << cert.max_subdivision_depth << '\n';
     return 0;
 }

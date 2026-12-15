@@ -42,8 +42,8 @@ struct GcopterPenaltyIntegralCostAdapter
 
     static constexpr int kDerivativeOrder = 3;
     double operator()(const SplineTrajectory::IntegralPointInfo &point,
-                      const SplineTrajectory::SampleState<3> &state,
-                      SplineTrajectory::SampleGradient<3> &gradient) const
+                      const SplineTrajectory::IntegralState<3> &state,
+                      SplineTrajectory::IntegralGradient<3> &gradient) const
     {
         const auto &p = state.p, &v = state.v, &a = state.a, &j = state.j;
         auto &gp = gradient.p, &gv = gradient.v, &ga = gradient.a, &gj = gradient.j;

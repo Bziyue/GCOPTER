@@ -11,16 +11,14 @@ namespace SmoothUnion {
 
 /** @brief 连续时间认证参数。深度按原段计，叶数与时限覆盖整条曲线。 */
 struct SplineHullCertOptions {
-    SplineTrajectory::ConvexHullBasis basis = SplineTrajectory::ConvexHullBasis::Bezier;
     double safety_margin = 0; ///< 要求的场深度（米）。
     int max_subdivision_depth = 12;
     std::size_t max_leaves = 16384;
     double budget_ms = 50;
 
-    /** @brief 检查基函数和资源限制。 @return 合法时为真。 */
+    /** @brief 检查场深度和资源限制。 @return 合法时为真。 */
     bool isValid() const {
-        using Basis = SplineTrajectory::ConvexHullBasis;
-        return (basis == Basis::Bezier || basis == Basis::MINVO) && std::isfinite(safety_margin) &&
+        return std::isfinite(safety_margin) &&
                safety_margin >= 0 && max_subdivision_depth >= 0 && max_subdivision_depth <= 40 &&
                max_leaves > 0 && std::isfinite(budget_ms) && budget_ms > 0;
     }
@@ -118,73 +116,9 @@ struct HullAccess {
 
 namespace hull {
 
-using Basis = SplineTrajectory::ConvexHullBasis;
 using Workspace = SplineTrajectory::ConvexHullWorkspace<3>;
 inline constexpr double eps = std::numeric_limits<double>::epsilon();
 using Controls = std::span<Vec3>;
-
-/**
- * @brief 用 Bernstein 系数下界包住一列权重的连续最小值，只细分可能含负值的区间。
- * @param c 局部 Bernstein 系数。
- * @param n 系数数目（至多八项）。
- * @param depth 剩余二分层数。
- * @return 系数凸包给出的下界，舍入余量由调用者统一计入。
- */
-inline double weightLower(std::array<double, 8> c, int n, int depth) {
-    const double lower = *std::min_element(c.begin(), c.begin() + n);
-    if (lower >= -1e-11 || depth == 0) {
-        return lower;
-    }
-    std::array<double, 8> right{};
-    for (int i = n - 1; i >= 0; --i) {
-        right[i] = c[n - 1];
-        for (int j = n - 1; j >= n - i; --j) {
-            c[j] = std::midpoint(c[j - 1], c[j]);
-        }
-    }
-    return std::min(weightLower(c, n, depth - 1), weightLower(right, n, depth - 1));
-}
-
-/** @brief 在数值 MINVO 凸包外加误差球。K 为实际使用的转换，W 为近似逆，显式计入 I−WK。 */
-struct MinvoMap {
-    Eigen::MatrixXd matrix;
-    double inflation = 0; ///< 乘局部 Bézier 控制点最大坐标得到欧氏误差半径。
-    double negative = 0;
-    double unity = 0;
-
-    /** @brief 从上游核一次构造并检验转换，无须假定浮点权重严格非负。 @param degree 多项式次数。 */
-    explicit MinvoMap(int degree) {
-        const int n = degree + 1;
-        const auto bezier = Workspace::powerToControlMatrix(Basis::Bezier, degree);
-        matrix = Workspace::powerToControlMatrix(Basis::MINVO, degree) * bezier.inverse();
-        const Eigen::MatrixXd w = matrix.inverse();
-        const double a = matrix.cwiseAbs().rowwise().sum().maxCoeff();
-        const double b = w.cwiseAbs().rowwise().sum().maxCoeff();
-        const Eigen::MatrixXd error = Eigen::MatrixXd::Identity(n, n) - w * matrix;
-        const double inverse_error = error.cwiseAbs().rowwise().sum().maxCoeff() + 128 * eps * (1 + a * b);
-        unity = (w.rowwise().sum().array() - 1).abs().maxCoeff() + 64 * eps * (1 + b);
-        for (int j = 0; j < n; ++j) {
-            std::array<double, 8> col{};
-            for (int i = 0; i < n; ++i) {
-                col[i] = w(i, j);
-            }
-            negative = std::max(negative, -weightLower(col, n, 18));
-        }
-        negative += 512 * eps * (1 + b);
-        // βW 的负项截零再归一化，权重 L1 改变量 ≤ unity + 2n·negative。
-        inflation = 2 * (inverse_error + a * (unity + 2 * n * negative + 64 * eps));
-        if (!matrix.allFinite() || !w.allFinite() || !(unity < 1) || !(inflation < 1)) {
-            throw Failure{Status::NumericalFailure, "unresolved MINVO transform"};
-        }
-    }
-};
-
-/** @brief 共享一次检验后的只读小矩阵。 @param degree 次数。 @return 对应转换。 */
-inline const MinvoMap& minvoMap(int degree) {
-    static const std::array<MinvoMap, 8> maps{MinvoMap(0), MinvoMap(1), MinvoMap(2), MinvoMap(3),
-                                             MinvoMap(4), MinvoMap(5), MinvoMap(6), MinvoMap(7)};
-    return maps.at(degree);
-}
 
 /**
  * @brief de Casteljau 原地二分，左半留在原缓冲，右半在递归期间独占一层。
@@ -329,19 +263,11 @@ struct Proof {
     /**
      * @brief 先证同一凸体的所有硬面，再用凸恢复场；跨缝时另试全局场球界。
      * @param points 世界控制点。
+     * @param box 全部控制点的包围盒。
      * @param error 控制点转换、细分和投影的总余量。
      * @param leaf 输出见证及连续上界。
      */
-    void inspect(Controls points, double error, CertifiedHullPiece& leaf) {
-        Bounds box{points.front(), points.front()};
-        for (const auto& p : points) {
-            deadline.obstacle();
-            if (!p.allFinite()) {
-                throw Failure{Status::NumericalFailure, "non-finite hull control"};
-            }
-            box.lower = box.lower.cwiseMin(p);
-            box.upper = box.upper.cwiseMax(p);
-        }
+    void inspect(Controls points, const Bounds& box, double error, CertifiedHullPiece& leaf) {
         const double target = -options.safety_margin;
         const double scale = corridor.cellCount() == 1 ? 1 : 1 / (1 + 2 * correction);
         const double offset = paddedSum(2 * corridor.blendWidth() / 3, field_inset);
@@ -423,23 +349,38 @@ struct Proof {
 template <int MaxCoefficients>
 void prove(const Corridor& corridor, const SplineTrajectory::PPolyND<3, MaxCoefficients>& poly,
            const SplineHullCertOptions& options, Deadline& deadline, SplineHullCertResult& result) {
-    if (corridor.empty() || !poly.isValid() || !options.isValid() ||
-        (options.basis == Basis::MINVO && poly.degree() > 7)) {
+    if (corridor.empty() || !poly.isValid() || !options.isValid() || poly.numSegments() <= 0 ||
+        poly.coefficientCount() <= 0 || (MaxCoefficients != Eigen::Dynamic && poly.coefficientCount() > MaxCoefficients) ||
+        poly.numSegments() > std::numeric_limits<int>::max() / poly.coefficientCount() ||
+        poly.coefficients().rows() != poly.numSegments() * poly.coefficientCount()) {
         throw Failure{Status::InvalidInput, "invalid corridor, polynomial or hull options"};
     }
     deadline.check();
     std::size_t leaves = poly.numSegments();
     const auto layers = static_cast<std::size_t>(options.max_subdivision_depth + 3);
-    const auto capacity = Workspace::kDefaultMemoryBudgetBytes / sizeof(Vec3) / layers;
+    constexpr std::size_t control_bytes = 64 * 1024 * 1024;
+    const auto capacity = control_bytes / sizeof(Vec3) / layers;
     if (leaves > options.max_leaves || static_cast<std::size_t>(poly.degree()) >= capacity) {
         throw Failure{Status::Capacity, "hull kernel or leaf capacity exceeded"};
     }
     const int n = poly.degree() + 1;
-    Eigen::MatrixXd transform;
-    if (n <= 64) {
-        transform = Workspace::powerToControlMatrix(Basis::Bezier, n - 1);
+    // 样条通常用满固定容量，跨认证共享只读小矩阵。一般 PPoly 的实际次数可以更低。
+    Eigen::MatrixXd scratch;
+    const auto& transform = [&]() -> const Eigen::MatrixXd& {
+        if constexpr (MaxCoefficients > 0 && MaxCoefficients <= 8) {
+            if (n == MaxCoefficients) {
+                static const auto fixed = Workspace::powerToControlMatrix(MaxCoefficients - 1);
+                return fixed;
+            }
+        }
+        if (n <= 64) {
+            scratch = Workspace::powerToControlMatrix(n - 1);
+        }
+        return scratch;
+    }();
+    if (n <= 64 && (transform.rows() != n || transform.cols() != n || !transform.allFinite())) {
+        throw Failure{Status::NumericalFailure, "invalid Bezier transform"};
     }
-    const auto* map = options.basis == Basis::MINVO ? &minvoMap(n - 1) : nullptr;
     Proof proof{corridor, options, deadline, -1, {}, {}, {}};
     result.pieces.reserve(leaves);
     std::vector<Vec3> storage(layers * n);
@@ -447,8 +388,8 @@ void prove(const Corridor& corridor, const SplineTrajectory::PPolyND<3, MaxCoeff
     Controls root(storage.data() + n, n);
     for (const auto piece : poly) {
         deadline.check();
-        if (!std::isfinite(piece.duration())) {
-            throw Failure{Status::NumericalFailure, "non-finite segment duration"};
+        if (!(piece.duration() > 0) || !std::isfinite(piece.duration())) {
+            throw Failure{Status::NumericalFailure, "invalid segment duration"};
         }
         const auto coefficients = piece.coefficients();
         // 先界定原始秒幂基每步 Horner 中间值。归一化后的高次项可能掩盖原始溢出。
@@ -462,7 +403,7 @@ void prove(const Corridor& corridor, const SplineTrajectory::PPolyND<3, MaxCoeff
             }
         }
         const Vec3 origin = coefficients.row(0).transpose();
-        // 在相对起点的局部坐标转换，避免 MINVO 第一列的舍入误差随世界平移放大。
+        // 在相对起点的局部坐标转换，避免世界平移放大控制点舍入误差。
         double power = 1;
         double magnitude = 1;
         for (int j = 1; j < n; ++j) {
@@ -479,21 +420,23 @@ void prove(const Corridor& corridor, const SplineTrajectory::PPolyND<3, MaxCoeff
         }
         for (int i = 0; i < n; ++i) {
             root[i].setZero();
-            double weight = 1;
+            long double ratio = 1;
             for (int j = 1; j <= i; ++j) {
                 deadline.obstacle();
                 // 超高次幂基逐行递推 C(i,j)/C(n−1,j)，避免构造平方规模的矩阵与大二项式。
                 if (n > 64) {
-                    weight *= static_cast<double>(i - j + 1) / (n - j);
-                } else {
-                    weight = transform(i, j);
+                    ratio *= static_cast<long double>(i - j + 1) / (n - j);
                 }
+                const double weight = n > 64 ? static_cast<double>(ratio) : transform(i, j);
                 root[i] += weight * world[j];
             }
         }
         // 按绝对幂项和包住归一化、二项式比值、点积和各层中点舍入。另计世界平移与面投影。
         const double guard = 64 * eps * (origin.cwiseAbs().maxCoeff() +
                              (n * (1 + options.max_subdivision_depth) + 2) * magnitude);
+        if (!std::isfinite(guard)) {
+            throw Failure{Status::NumericalFailure, "unbounded hull error"};
+        }
         const auto measure = [&](double u) {
             deadline.check();
             const Vec3 x = piece.evaluateLocal(piece.duration() * u);
@@ -512,29 +455,20 @@ void prove(const Corridor& corridor, const SplineTrajectory::PPolyND<3, MaxCoeff
         const auto recurse = [&](auto&& self, Controls local, double a, double b, int depth) -> Coverage {
             deadline.check();
             result.max_subdivision_depth = std::max(result.max_subdivision_depth, depth);
-            double error = guard;
-            if (map) {
-                double radius = 0;
-                for (int i = 0; i < n; ++i) {
-                    Vec3 sum = Vec3::Zero();
-                    for (int j = 0; j < n; ++j) {
-                        sum += map->matrix(i, j) * local[j];
-                    }
-                    radius = std::max(radius, local[i].cwiseAbs().maxCoeff());
-                    world[i] = origin + sum;
+            // 还原世界坐标时同步检查有限性并累计包围盒，避免二次遍历。
+            Bounds box{origin + local.front(), origin + local.front()};
+            for (int i = 0; i < n; ++i) {
+                deadline.obstacle();
+                const Vec3 point = origin + local[i];
+                if (!point.allFinite()) {
+                    throw Failure{Status::NumericalFailure, "non-finite hull control"};
                 }
-                error += map->inflation * radius;
-            } else {
-                for (int i = 0; i < n; ++i) {
-                    deadline.obstacle();
-                    world[i] = origin + local[i];
-                }
-            }
-            if (!std::isfinite(error)) {
-                throw Failure{Status::NumericalFailure, "unbounded hull error"};
+                world[i] = point;
+                box.lower = box.lower.cwiseMin(point);
+                box.upper = box.upper.cwiseMax(point);
             }
             CertifiedHullPiece leaf{piece.index(), depth, a, b};
-            proof.inspect(world, error, leaf);
+            proof.inspect(world, box, guard, leaf);
             if (leaf.field_certified) {
                 result.pieces.push_back(leaf);
                 return {true, true};
@@ -590,7 +524,7 @@ void prove(const Corridor& corridor, const SplineTrajectory::PPolyND<3, MaxCoeff
  * @brief 认证任意容量的三维分段多项式，分别报告硬凸体覆盖与连续场深度。
  * @param corridor 已生成的走廊。
  * @param poly 局部秒幂基多项式。
- * @param options 基函数、目标深度、细分和时限。
+ * @param options 目标深度、细分和时限。
  * @return 连续证书或失败原因。无法证明不等同于已发生碰撞。
  */
 template <int MaxCoefficients>

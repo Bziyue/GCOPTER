@@ -26,8 +26,6 @@ install(DIRECTORY include/ DESTINATION include)
 install(FILES "${SMOOTH_UNION_SPLINE_INCLUDE_DIR}/SplineTrajectory/SplineTrajectory.hpp"
     "${SMOOTH_UNION_SPLINE_INCLUDE_DIR}/SplineTrajectory/SplineConvexHull.hpp"
     DESTINATION include/SmoothUnion/vendor/SplineTrajectory)
-install(FILES "${SMOOTH_UNION_SPLINE_NOTICES_FILE}"
-    DESTINATION share/SmoothUnion RENAME THIRD_PARTY_NOTICES.md)
 install(FILES LICENSE DESTINATION share/SmoothUnion)
 install(EXPORT SmoothUnionTargets NAMESPACE SmoothUnion:: DESTINATION "${package_dir}")
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/SmoothUnionConfig.cmake"
@@ -56,7 +54,7 @@ if(BUILD_TESTING AND SMOOTH_UNION_BUILD_TESTING)
     set_tests_properties(smooth_union_install PROPERTIES FIXTURES_SETUP smooth_union_package)
     add_test(NAME smooth_union_dependencies COMMAND ${CMAKE_COMMAND}
         "-Dmodule=${CMAKE_CURRENT_SOURCE_DIR}" "-Dwork=${CMAKE_CURRENT_BINARY_DIR}/dependency-test"
-        "-Dnotices=${SMOOTH_UNION_SPLINE_NOTICES_FILE}" "-Dprefix=${prefix}"
+        "-Dheaders=${SMOOTH_UNION_SPLINE_INCLUDE_DIR}" "-Dprefix=${prefix}"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/dependencies.cmake")
     set_tests_properties(smooth_union_dependencies PROPERTIES FIXTURES_REQUIRED smooth_union_package)
     add_test(NAME smooth_union_consumer COMMAND ${CMAKE_CTEST_COMMAND} --build-and-test

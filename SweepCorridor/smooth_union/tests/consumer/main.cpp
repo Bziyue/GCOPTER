@@ -15,7 +15,6 @@ int main() {
         return 2;
     }
     SplineHullCertOptions options;
-    options.basis = SplineTrajectory::ConvexHullBasis::MINVO;
     const auto cert = certifySplineHull(result.corridor, initial.spline.polynomial(), options);
     return cert && cert.polytope_certified && cert.field_certified ? 0 : 3;
 }

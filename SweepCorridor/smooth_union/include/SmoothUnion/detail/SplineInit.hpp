@@ -604,8 +604,8 @@ inline std::vector<double> timing(const std::vector<Vec3>& points, const std::ve
     for (bool start : {true, false}) {
         const auto i = start ? 0 : n - 1;
         const Vec3 tangent = (points[i + 1] - points[i]).normalized();
-        const Vec3& velocity = start ? boundary.start_velocity : boundary.end_velocity;
-        const Vec3& acceleration = start ? boundary.start_acceleration : boundary.end_acceleration;
+        const Vec3& velocity = start ? boundary.start.v : boundary.end.v;
+        const Vec3& acceleration = start ? boundary.start.a : boundary.end.a;
         const double base = (knots[i + 1] - knots[i]) / speed;
         const double along = velocity.dot(tangent);
         const double lateral = (velocity - along * tangent).norm();
@@ -618,9 +618,9 @@ inline std::vector<double> timing(const std::vector<Vec3>& points, const std::ve
         }
     }
     // 极短静止单段按至少 5 cm 的巡航时间起步，避免末端高阶导数相消时放大舍入误差。
-    if (n == 1 && order >= 5 && boundary.start_velocity.isZero(0) && boundary.end_velocity.isZero(0) &&
-        boundary.start_acceleration.isZero(0) && boundary.end_acceleration.isZero(0) &&
-        (order < 7 || (boundary.start_jerk.isZero(0) && boundary.end_jerk.isZero(0)))) {
+    if (n == 1 && order >= 5 && boundary.start.v.isZero(0) && boundary.end.v.isZero(0) &&
+        boundary.start.a.isZero(0) && boundary.end.a.isZero(0) &&
+        (order < 7 || (boundary.start.j.isZero(0) && boundary.end.j.isZero(0)))) {
         times.front() = std::max(times.front(), 0.05 / speed);
     }
     return times;
@@ -678,12 +678,12 @@ void checkSolution(const SplineOfOrder<Order>& spline, Deadline& deadline) {
                     throw Failure{Status::NumericalFailure, "spline boundary derivative residual too large"};
                 }
             };
-            check(1, start ? bc.start_velocity : bc.end_velocity);
+            check(1, start ? bc.start.v : bc.end.v);
             if constexpr (Order >= 5) {
-                check(2, start ? bc.start_acceleration : bc.end_acceleration);
+                check(2, start ? bc.start.a : bc.end.a);
             }
             if constexpr (Order == 7) {
-                check(3, start ? bc.start_jerk : bc.end_jerk);
+                check(3, start ? bc.start.j : bc.end.j);
             }
         }
     }
@@ -703,11 +703,12 @@ void retime(SplineInitResult<Order>& result, Deadline& deadline) {
     const double total = std::accumulate(times.begin(), times.end(), 0.0);
     SplineOfOrder<Order> candidate;
     std::vector<double> trial(times.size());
+    Eigen::VectorXd grad(times.size());
+    double energy = result.spline.energy();
     for (int pass = 0; pass < 3; ++pass) {
         deadline.check();
         const auto& spline = result.spline;
-        const double energy = spline.energy();
-        Eigen::VectorXd grad = spline.energyDurationGradient();
+        spline.energyDurationGradient(grad);
         const Eigen::Map<const Eigen::VectorXd> current(times.data(), times.size());
         // 剔除加权均值后，增量 ΔTᵢ ∝ −Tᵢ(gᵢ − ḡ) 的和为零。
         const double scale = grad.cwiseAbs().maxCoeff();
@@ -736,10 +737,15 @@ void retime(SplineInitResult<Order>& result, Deadline& deadline) {
             if (prefix + trial.back() != total) {
                 continue;
             }
-            candidate.update(trial, spline.waypoints(), 0.0, spline.boundary());
+            const auto status = candidate.update(trial, spline.waypoints(), 0.0, spline.boundary());
             deadline.check();
-            if (candidate.isValid() && candidate.energy() < energy) {
+            if (!status) {
+                continue;
+            }
+            const double trial_energy = candidate.energy();
+            if (std::isfinite(trial_energy) && trial_energy < energy) {
                 checkSolution<Order>(candidate, deadline);
+                energy = trial_energy;
                 times.swap(trial);
                 std::swap(result.spline, candidate);
                 accepted = true;
@@ -845,6 +851,8 @@ std::vector<bool> verify(const Corridor& corridor, const SplineInitOptions& opti
     depths.reserve(result.durations.size() * samples + 1);
     std::size_t checks = 0;
     int hint = -1;
+    Vec3 endpoint = Vec3::Zero();
+    FieldJet endpoint_jet;
     const auto measure = [&](const auto& piece, double t) {
         if ((checks & 7) == 0) {
             deadline.check();
@@ -852,7 +860,14 @@ std::vector<bool> verify(const Corridor& corridor, const SplineInitOptions& opti
         if (++checks > max_checks) {
             throw Failure{Status::Capacity, "adaptive verification capacity exceeded"};
         }
-        const auto jet = HullAccess::query(corridor, piece.evaluateLocal(t), hint, deadline);
+        const Vec3 point = piece.evaluateLocal(t);
+        // 左右端点的独立 Horner 结果完全相同时复用微分，仍分别检查两段的导数和场深度。
+        const bool shared = t == 0 && piece.index() > 0 && point == endpoint;
+        const auto jet = shared ? endpoint_jet : HullAccess::query(corridor, point, hint, deadline);
+        if (t == piece.duration()) {
+            endpoint = point;
+            endpoint_jet = jet;
+        }
         if (!std::isfinite(jet.value)) {
             throw Failure{Status::NumericalFailure, "non-finite spline sample"};
         }
@@ -979,9 +994,9 @@ SplineInitResult<Order> initializeSpline(const Corridor& corridor,
     detail::Deadline deadline(options.budget_ms, start);
     SplineInitResult<Order> result;
     detail::runSpline(result, "spline initialization deadline exceeded", [&] {
-        if (!options.isValid() || corridor.empty() || !boundary.start_velocity.allFinite() ||
-            !boundary.end_velocity.allFinite() || !boundary.start_acceleration.allFinite() ||
-            !boundary.end_acceleration.allFinite() || !boundary.start_jerk.allFinite() || !boundary.end_jerk.allFinite()) {
+        if (!options.isValid() || corridor.empty() || !boundary.start.v.allFinite() ||
+            !boundary.end.v.allFinite() || !boundary.start.a.allFinite() ||
+            !boundary.end.a.allFinite() || !boundary.start.j.allFinite() || !boundary.end.j.allFinite()) {
             throw detail::Failure{Status::InvalidInput, "invalid spline options, boundary or corridor"};
         }
         deadline.check();
@@ -1002,13 +1017,18 @@ SplineInitResult<Order> initializeSpline(const Corridor& corridor,
                     candidate.durations = init::timing(candidate.waypoints, knots, boundary,
                                                        options.nominal_speed, Order, deadline);
                 }
-                typename SplineOfOrder<Order>::CoefficientMatrix points(candidate.waypoints.size(), 3);
+                typename SplineOfOrder<Order>::WaypointMatrix points(candidate.waypoints.size(), 3);
                 for (std::size_t i = 0; i < candidate.waypoints.size(); ++i) {
                     deadline.obstacle();
                     points.row(i) = candidate.waypoints[i].transpose();
                 }
                 init::checkTimes<Order>(candidate.durations, deadline);
-                candidate.spline.update(candidate.durations, points, 0.0, boundary);
+                const auto status = candidate.spline.update(candidate.durations, points, 0.0, boundary);
+                if (!status) {
+                    const auto failure = status.code == SplineTrajectory::ErrorCode::ResourceLimit ?
+                                         Status::Capacity : Status::NumericalFailure;
+                    throw detail::Failure{failure, status.message};
+                }
                 init::checkSolution<Order>(candidate.spline, deadline);
                 if (candidate.refinement_rounds == 0) {
                     init::retime(candidate, deadline);

@@ -1,14 +1,21 @@
 # 样条与优化内核来源
 
-来源：`/home/zdp/WorkSpace/ubuntu2004/SwarmDevelop/diff-planner-swarm`
+## SplineTrajectory
 
-固定提交：`7e41f0d1d1771aadc3e36e447d321e3bea4e59ff`。读取时源工作区干净。四个头原样复制，未翻译或格式化。源库在上游导入版基础上的零梯度快速路径、数值修复及 L-BFGS 修改均保留；不宣称与原始上游一致。
+三个公共头文件原样同步自 `/home/zdp/WorkSpace/SplineTrajectory`，固定提交 `92b3a56cf29ea90d4e80791e9752a886d40d9112`。该版本已移除 MINVO，凸包仅使用 Bézier 基。三个文件均按 MIT 许可分发，版权和许可全文保留在各自文件头。
+
+| 本仓库文件 | 上游文件 | SHA256 |
+|---|---|---|
+| `gcopter/include/SplineTrajectory/SplineTrajectory.hpp` | `include/SplineTrajectory.hpp` | `cb61d7352a6b2ae4c85f7e53e93f1ca6fa3084d9cbec195f4c71ae199beb62d3` |
+| `gcopter/include/SplineTrajectory/SplineOptimizer.hpp` | `include/SplineOptimizer.hpp` | `bad1822fcf5463a02d7c92b4737082bff3f422efd9ef1bcbc19577d7ff738a2b` |
+| `gcopter/include/SplineTrajectory/SplineConvexHull.hpp` | `include/SplineConvexHull.hpp` | `787b52637047de0cfe7e61812f9cba5d85f2181c35a33c46bf3a303e39bea888` |
+
+SmoothUnion 安装包只随附样条与凸包两个头文件。需要优化器的应用使用同一提交的 `SplineOptimizer.hpp`。升级时逐文件核对哈希并重跑数值与安装回归。
+
+## L-BFGS
+
+`lbfgs.hpp` 沿用 `/home/zdp/WorkSpace/ubuntu2004/SwarmDevelop/diff-planner-swarm` 的提交 `7e41f0d1d1771aadc3e36e447d321e3bea4e59ff`，保留该来源的求解器修改。归属与 MIT 许可见 [GCOPTER/LICENSE](../GCOPTER/LICENSE)。
 
 | 本仓库文件 | 来源文件 | SHA256 |
 |---|---|---|
-| `gcopter/include/SplineTrajectory/SplineTrajectory.hpp` | `include/DiffSwarm/planning/backend/spline/SplineTrajectory.hpp` | `6bfb00517539a826a586c60969ea8149973e7db3bfddbe630646ff6484f3cd72` |
-| `gcopter/include/SplineTrajectory/SplineOptimizer.hpp` | `include/DiffSwarm/planning/backend/spline/SplineOptimizer.hpp` | `350ebdc806a5399250d3aafc753f78097c3cf20b0c20d17858c9f2daf20f80dc` |
-| `gcopter/include/SplineTrajectory/SplineConvexHull.hpp` | `include/DiffSwarm/planning/backend/spline/SplineConvexHull.hpp` | `221a30e2247f6c71218d7e02e7228e802a60c820574f11f24b442da9bbb09c33` |
 | `gcopter/include/gcopter/lbfgs.hpp` | `include/DiffSwarm/planning/backend/optimizer/lbfgs.hpp` | `f42f908cea57fb2feabc676826e50bcc038e3459fca5739cb50091b0910c31be` |
-
-更新时从上述来源同步四头，核对哈希，迁移调用方并运行数值及构建回归。Spline 三头保留 MIT 许可；MINVO 声明见本目录 THIRD_PARTY_NOTICES.md。L-BFGS 归属与 MIT 许可见 third_party/GCOPTER/LICENSE。

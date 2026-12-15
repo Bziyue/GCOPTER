@@ -44,16 +44,16 @@ public:
 
     int dimension(int index) const
     {
-        if (identity_mode || !v_polys || !v_poly_idx || index <= 0 || index > num_segments)
+        if (identity_mode || !v_polys || !v_poly_idx || index <= 0 || index >= num_segments)
         {
             return 3;
         }
         return (*v_polys)[(*v_poly_idx)(index - 1)].cols();
     }
 
-    VectorType toPhysical(const Eigen::Ref<const Eigen::VectorXd> &xi, int index) const
+    VectorType forward(const Eigen::Ref<const Eigen::VectorXd> &xi, int index) const
     {
-        if (identity_mode || !v_polys || !v_poly_idx || index <= 0 || index > num_segments)
+        if (identity_mode || !v_polys || !v_poly_idx || index <= 0 || index >= num_segments)
         {
             return xi.head<3>();
         }
@@ -72,9 +72,9 @@ public:
         return poly.rightCols(k - 1) * r.cwiseProduct(r) + poly.col(0);
     }
 
-    Eigen::VectorXd toUnconstrained(const VectorType &p, int index) const
+    Eigen::VectorXd inverse(const VectorType &p, int index) const
     {
-        if (identity_mode || !v_polys || !v_poly_idx || index <= 0 || index > num_segments)
+        if (identity_mode || !v_polys || !v_poly_idx || index <= 0 || index >= num_segments)
         {
             return p;
         }
@@ -89,12 +89,12 @@ public:
         return xi;
     }
 
-    /** @brief Pull back a waypoint gradient into the preallocated spatial slice. */
-    void backwardInto(const Eigen::Ref<const Eigen::VectorXd> &xi,
-                      const VectorType &grad_p, int index,
-                      Eigen::Ref<Eigen::VectorXd> output) const
+    /** @brief 将航点梯度反传并覆盖预分配的空间变量切片。 */
+    void backward(const Eigen::Ref<const Eigen::VectorXd> &xi,
+                  const VectorType &grad_p, int index,
+                  Eigen::Ref<Eigen::VectorXd> output) const
     {
-        if (identity_mode || !v_polys || !v_poly_idx || index <= 0 || index > num_segments)
+        if (identity_mode || !v_polys || !v_poly_idx || index <= 0 || index >= num_segments)
         {
             output = grad_p;
             return;
