@@ -1,7 +1,7 @@
 #include <SmoothUnion/SmoothUnion.hpp>
 #include <iostream>
 
-/** @brief 构造带悬垂体素的折角走廊，查询同框外侧的自由点。 @return 生成及审计成功时返回零。 */
+/** @brief 由折角主单元生成五阶初值并独立认证。 @return 审计与连续认证均成功返回零，否则返回失败阶段编号。 */
 int main() {
     using namespace SmoothUnion;
     const auto map = ObstacleMap::fromOccupiedVoxels({{-1.5, -2.5, 0.5}}, 0.25);
@@ -18,16 +18,25 @@ int main() {
     }
     const auto jet = result.corridor.query({-2, -3, 0});
     std::cout << "field = " << jet.value << ", gradient = " << jet.gradient.transpose() << '\n';
+
+    // 首尾位置来自主单元保护弦，只需指定边界导数与修复预算。
+
     SplineTrajectory::BoundaryConditions<3> boundary;
     boundary.start.v = {0.5, 0, 0};
     SplineInitOptions init;
     init.nominal_speed = 3.0;
+    init.max_pullback_steps = 6;
+    init.pullback_depth = 2;
+    init.pullback_step = 0.4;
     init.safety_margin = 0.02;
     const auto initial = initializeSpline<5>(result.corridor, boundary, init);
     if (!initial) {
         std::cerr << statusName(initial.status) << " " << initial.message << '\n';
         return 3;
     }
+    std::cout << "primary cells = " << result.corridor.primaryCellCount()
+              << ", pullback steps = " << initial.pullback_steps
+              << ", refinement rounds = " << initial.refinement_rounds << '\n';
     std::cout << "segments = " << initial.spline.numSegments() << ", duration = "
               << initial.spline.duration() << " s, sampled max phi = " << initial.max_phi
               << " m, certified upper bound = " << initial.max_phi_bound << " m\n";
@@ -35,7 +44,9 @@ int main() {
         std::cerr << initial.message << '\n';
         return 4;
     }
+
     // 优化器修改样条后可以独立重新认证。这里复核分段多项式的连续上界。
+
     SplineHullCertOptions proof;
     proof.safety_margin = init.safety_margin;
     const auto cert = certifySplineHull(result.corridor, initial.spline, proof);

@@ -278,4 +278,48 @@ inline void inflate(const Scene& scene, const Candidates& input, Draft& cell, Wo
     }
 }
 
+/**
+ * @brief 六项单纯形上 Σp^(3/2) ≥ 1/√6，故封顶最大损失小于带宽的 0.4 倍。
+ * @param[in] cell 已确定封顶带宽的单元。
+ * @param[in] index 面编号，仅前六个框面需要预留封顶损失。
+ * @return 额外内移量（米）。
+ */
+inline double capMargin(const Draft& cell, std::size_t index) {
+    return index < box_faces ? cap_loss_ratio * cell.cap_width : 0;
+}
+
+/**
+ * @brief 计算保证位于恢复场严格内核所需的面余量。
+ * @param[in] cell 已有正面带宽的单元。
+ * @param[in] blend 正的并集带宽（米）。
+ * @return 两层单纯形最大损失与内缩偏置之和（米）。
+ */
+inline double coreMargin(const Draft& cell, double blend) {
+    return 2 * (cell.face_width + blend) / 3 + field_inset;
+}
+
+/**
+ * @brief 沿世界射线计算到内移半空间交的可达距离。
+ * @param[in] cell 有界凸单元。
+ * @param[in] origin 射线起点（米），须在内移后的单元内。
+ * @param[in] direction 世界单位方向；非单位时返回沿该向量的比例。
+ * @param[in] margin 各面向内平移的距离（米）。
+ * @param[in,out] deadline 生成时限。
+ * @return 最小非负交点参数，无正向约束时返回正无穷，超时中断生成。
+ */
+inline double reach(const Draft& cell, const Vec3& origin, const Vec3& direction,
+                    double margin, Deadline& deadline) {
+    double distance = infinity;
+    for (std::size_t index = 0; index < cell.faces.size(); ++index) {
+        deadline.obstacle();
+        const auto& face = cell.faces[index];
+        const double rate = face.normal.dot(direction);
+        if (rate > 0) {
+            const double gap = -face.signedDistance(origin) - margin - capMargin(cell, index);
+            distance = std::min(distance, std::max(0.0, gap) / rate);
+        }
+    }
+    return distance;
+}
+
 } // namespace SmoothUnion::detail

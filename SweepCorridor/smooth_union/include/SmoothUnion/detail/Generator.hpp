@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Guide.hpp"
+#include "Inflation.hpp"
 #include <utility>
 
 namespace SmoothUnion::detail {
@@ -569,6 +569,60 @@ namespace SmoothUnion {
 class Generator {
     Options options_;
 
+    /**
+     * @brief 窄带或大坐标下，用发布所用的带宽和索引复核种子与各保护弦的凸内核。
+     * @param[in] corridor 已完成索引的只读走廊。
+     * @param[in] path 世界系种子点（米）。
+     * @param[in,out] deadline 本次生成的毫秒时限。
+     * @return 无返回值，点未严格内接或超时则中断生成。
+     */
+    static void verifyProtection(const Corridor& corridor, const std::vector<Vec3>& path,
+                                 detail::Deadline& deadline) {
+        if (!corridor.large_coords_) {
+            return;
+        }
+        // 最终场与恢复场均在树遍历和面扫描内部轮询同一时限。
+
+        int hint = -1;
+        for (const auto& point : path) {
+            deadline.check();
+            if (!(corridor.queryImpl(point, hint, &deadline).value < 0)) {
+                throw detail::Failure{Status::VerificationFailed, "seed leaves final field"};
+            }
+        }
+
+        // 同一个恢复场的严格负子水平集为凸集，故只需复核两个端点。
+
+        for (std::size_t index = 0; index < corridor.primaryCellCount(); ++index) {
+            deadline.check();
+            const auto& cell = corridor.cells()[index];
+            const int witness = static_cast<int>(index);
+            if (!(corridor.repairImpl(witness, cell.first, &deadline).value < 0 &&
+                  corridor.repairImpl(witness, cell.last, &deadline).value < 0)) {
+                throw detail::Failure{Status::VerificationFailed, "chord leaves final core"};
+            }
+        }
+    }
+
+    /**
+     * @brief 按最终主辅单元前缀汇总几何规模。
+     * @param[in] corridor 已完成索引的走廊。
+     * @param[in,out] deadline 本次生成的毫秒时限。
+     * @return 不含耗时的统计，超时中断生成。
+     */
+    static Metrics summarize(const Corridor& corridor, detail::Deadline& deadline) {
+        Metrics metrics;
+        metrics.main_cells = corridor.primaryCellCount();
+        metrics.auxiliary_cells = corridor.cellCount() - metrics.main_cells;
+        metrics.blend_width = corridor.blendWidth();
+        for (const auto& cell : corridor.cells()) {
+            deadline.obstacle();
+            metrics.total_faces += cell.faceCount();
+            metrics.max_cell_faces = std::max(metrics.max_cell_faces, cell.faceCount());
+        }
+        return metrics;
+    }
+
 public:
     /**
      * @brief 保存生成配置，不持有路径、地图或查询缓存。
@@ -579,10 +633,10 @@ public:
     }
 
     /**
-     * @brief 预检种子、构造主辅认证凸体和独立引导线。
-     * @param seed 世界折线（米），去重后至少含一条非零边。
-     * @param map 只读原始实体体素、点或球索引，与种子同坐标系。
-     * @param bounds 有限且严格有序的世界边界（米）。
+     * @brief 预检种子、构造主辅认证凸体并保留主单元保护弦。
+     * @param[in] seed 世界折线（米），去重后至少含一条非零边。
+     * @param[in] map 只读原始实体体素、点或球索引，与种子同坐标系。
+     * @param[in] bounds 有限且严格有序的世界边界（米）。
      * @return 成功时含完整只读走廊；失败时含状态、诊断和耗时，不发布部分几何。
      */
     Result generate(const std::vector<Vec3>& seed, const ObstacleMap& map, const Bounds& bounds) const {
@@ -605,40 +659,14 @@ public:
             std::vector<construction::Candidates> cache;
             auto drafts = construction::primaryCells(scene, path, bounds, cache);
             corridor.blend_ = construction::tuneWidths(drafts, deadline);
-            corridor.spine_ = construction::guide(drafts, corridor.blend_, deadline);
+            corridor.primary_count_ = drafts.size();
             corridor.auxiliary_ends_ = construction::explore(scene, corridor.blend_, drafts, cache);
             corridor.indexCells(drafts, deadline);
-            // 窄带或大坐标触发高精度查询时，用最终索引和实际带宽复核保护点。
-            if (corridor.large_coords_) {
-                for (const auto& point : path) {
-                    deadline.check();
-                    if (!(corridor.query(point).value < 0)) {
-                        throw construction::Failure{Status::VerificationFailed, "seed leaves final field"};
-                    }
-                }
-                for (std::size_t i = 0; i < corridor.primaryCellCount(); ++i) {
-                    const auto check = [&](const Vec3& point) {
-                        deadline.check();
-                        if (!(corridor.repairField(static_cast<int>(i), point).value < 0)) {
-                            throw construction::Failure{Status::VerificationFailed, "point leaves final core"};
-                        }
-                    };
-                    check(corridor.cells()[i].first);
-                    check(corridor.cells()[i].last);
-                    for (const auto& control : corridor.spine()[i]) {
-                        check(control);
-                    }
-                }
-            }
-            Metrics metrics;
-            metrics.main_cells = corridor.primaryCellCount();
-            metrics.auxiliary_cells = corridor.cellCount() - metrics.main_cells;
-            metrics.blend_width = corridor.blendWidth();
-            for (const auto& cell : corridor.cells()) {
-                deadline.obstacle();
-                metrics.total_faces += cell.faceCount();
-                metrics.max_cell_faces = std::max(metrics.max_cell_faces, cell.faceCount());
-            }
+            verifyProtection(corridor, path, deadline);
+
+            // 预算包含统计和高精度复核，通过后一次性发布。
+
+            const auto metrics = summarize(corridor, deadline);
             deadline.check();
             result.metrics = metrics;
             result.corridor = std::move(corridor);

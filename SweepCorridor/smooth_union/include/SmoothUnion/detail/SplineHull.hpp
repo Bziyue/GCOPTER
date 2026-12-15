@@ -59,9 +59,10 @@ namespace detail {
 
 /**
  * @brief 错误路径不能依赖再次分配成功。内存耗尽时优先保留状态码。
- * @param result 待写入的公开结果。
- * @param status 失败状态。
- * @param message 静态诊断。
+ * @param[out] result 调用方独占的公开结果。
+ * @param[in] status 失败状态。
+ * @param[in] message 调用期间有效的非空诊断字符串，不接管所有权。
+ * @return 无返回值，无法分配诊断时保留状态码。
  */
 inline void splineFailure(auto& result, Status status, const char* message) noexcept {
     result.status = status;
@@ -72,17 +73,26 @@ inline void splineFailure(auto& result, Status status, const char* message) noex
     }
 }
 
+/** @brief 跨层传递子认证的自有诊断，避免借用临时字符串。 */
+struct SplineDiagnostic {
+    Status status = Status::InvalidInput;
+    std::string message{};
+};
+
 /**
  * @brief 统一样条各入口的资源失败和数值失败映射，保留已写入的诊断。
- * @param result 公开结果。
- * @param timeout 超时诊断。
- * @param run 本次求解或认证。
+ * @param[in,out] result 调用方独占的公开结果。
+ * @param[in] timeout 调用期间有效的非空超时诊断，不接管所有权。
+ * @param[in] run 同步执行本次求解或认证的回调。
+ * @return 无返回值，已知资源、数值或时限错误转换为状态与诊断。
  */
 inline void runSpline(auto& result, const char* timeout, const auto& run) {
     try {
         run();
     } catch (const DeadlineExceeded&) {
         splineFailure(result, Status::Timeout, timeout);
+    } catch (const SplineDiagnostic& failure) {
+        splineFailure(result, failure.status, failure.message.c_str());
     } catch (const Failure& failure) {
         splineFailure(result, failure.status, failure.message);
     } catch (const std::bad_alloc&) {
@@ -100,6 +110,18 @@ struct HullAccess {
             return corridor.queryImpl(x, hint, &deadline);
         }
         return corridor.query(x, hint);
+    }
+
+    /**
+     * @brief 在构造时限内查询指定单元的凸恢复场。
+     * @param[in] corridor 只读走廊。
+     * @param[in] witness 有效单元编号。
+     * @param[in] point 世界点（米）。
+     * @param[in,out] deadline 包含大面集扫描的协作时限。
+     * @return 场值（米）与世界梯度，超时中断初始化。
+     */
+    static FieldJet repair(const Corridor& corridor, int witness, const Vec3& point, Deadline& deadline) {
+        return corridor.repairImpl(witness, point, &deadline);
     }
 
     /** @brief 查找同一硬凸体并优先选能证明场界者。 */

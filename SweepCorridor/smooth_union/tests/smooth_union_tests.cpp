@@ -133,9 +133,9 @@ double checkJet(const Corridor& corridor, const Vec3& point) {
 }
 
 /**
- * @brief 检查原始地图的生成、证书、统计、导出框和整段引导线内核。
- * @param map 具有非空候选的世界实体索引。
- * @param world 有限世界框（米）。
+ * @brief 检查原始地图的生成、证书、统计、导出框和整段保护弦内核。
+ * @param[in] map 具有非空候选的世界实体索引。
+ * @param[in] world 有限世界框（米）。
  * @return 非空走廊，任一证书或几何约束不符时断言失败。
  */
 Corridor checkMap(const sc::ObstacleMap& map, const sc::Bounds& world) {
@@ -151,7 +151,7 @@ Corridor checkMap(const sc::ObstacleMap& map, const sc::Bounds& world) {
     assert(metrics.blend_width == corridor.blendWidth() && metrics.total_ms > 0);
     const auto box = corridor.bounds();
 
-    // 两端和四个控制点均须位于同一凸恢复场内核，节点两侧导数相同。
+    // 保护弦两端及内部点均须位于同一凸恢复场内核，接缝逐位相同。
 
     for (std::size_t index = 0; index < corridor.cellCount(); ++index) {
         const auto& cell = corridor.cells()[index];
@@ -165,15 +165,9 @@ Corridor checkMap(const sc::ObstacleMap& map, const sc::Bounds& world) {
             assert(cell.first == cell.last);
             continue;
         }
-        const auto& curve = corridor.spine()[index];
-        for (const auto& point : curve) {
-            assert(corridor.repairField(witness, point).value < 0);
-        }
-        if (index > 0) {
-            const auto& previous = corridor.spine()[index - 1];
-            assert(previous.back() == curve.front());
-            assert(((previous[3] - previous[2]) - (curve[1] - curve[0])).norm() < 1e-12);
-        }
+        assert(cell.first != cell.last);
+        assert(cell.first == (index == 0 ? path.front() : corridor.cells()[index - 1].last));
+        assert(corridor.repairField(witness, 0.5 * (cell.first + cell.last)).value < 0);
     }
 
     // 改变审计输入而不重新生成，防止复用旧见证或忽略世界界。
@@ -245,9 +239,8 @@ void overhangingCorner() {
     for (int index = 0; index < 2; ++index) {
         assert(corridor.repairField(index, seed[index]).value < 0);
         assert(corridor.repairField(index, seed[index + 1]).value < 0);
-        for (const auto& control : corridor.spine()[index]) {
-            assert(corridor.repairField(index, control).value < 0);
-        }
+        assert(corridor.cells()[index].first == seed[index]);
+        assert(corridor.cells()[index].last == seed[index + 1]);
     }
 
     // 总容量紧张时优先保留常规视点，不得把可选探索当成必需容量。
@@ -473,8 +466,8 @@ void translatedGeometry() {
 
 /**
  * @brief 验证圆角的解析内移、原始短边合并和弦段碰撞时的回退。
- * @param world 不截断局部框的世界边界（米）。
- * @return 无返回值；封顶、原种子或引导线偏离内核时断言失败。
+ * @param[in] world 不截断局部框的世界边界（米）。
+ * @return 无返回值；封顶、原种子或保护弦偏离内核时断言失败。
  */
 void roundedSpans(const sc::Bounds& world) {
     Options options;
@@ -510,7 +503,7 @@ void roundedSpans(const sc::Bounds& world) {
     for (int index = 0; index < 2; ++index) {
         const auto& part = split.corridor.cells()[index];
         assert(part.first == seed[index] && part.last == seed[index + 1]);
-        for (const auto& point : split.corridor.spine()[index]) {
+        for (const auto& point : {part.first, part.last}) {
             assert(split.corridor.repairField(index, point).value < 0);
         }
     }
@@ -628,7 +621,7 @@ void edgeCases(const sc::Bounds& world) {
     }
 }
 
-/** @brief 大坐标下不得发布丢失原始顶点或引导线的走廊，安全的合段仍可用。 */
+/** @brief 大坐标下不得发布丢失原始顶点或保护弦的走廊，安全的合段仍可用。 @return 无返回值，违反契约时断言失败。 */
 void cancellationInCore() {
     constexpr double x = 0x1p50;
     constexpr double y = -x + 0.25;
@@ -650,9 +643,8 @@ void cancellationInCore() {
     for (const auto& point : merged) {
         assert(safe.corridor.repairField(0, point).value < 0);
     }
-    for (const auto& control : safe.corridor.spine().front()) {
-        assert(safe.corridor.contains(control));
-    }
+    assert(safe.corridor.cells().front().first == seed.front());
+    assert(safe.corridor.cells().front().last == seed.back());
 }
 
 /** @brief 分别隔离净空求和向下舍入和世界界相减向上舍入的失证情形。 */
@@ -704,7 +696,7 @@ void singleCellSign() {
     }
 }
 
-/** @brief 超过一次轮询间隔的面表必须在内层响应已过期的时限。 */
+/** @brief 超过一次轮询间隔的面表必须在内层响应已过期的时限。 @return 无返回值，违反契约时断言失败。 */
 void faceDeadlines() {
     namespace impl = sc::detail;
     impl::Draft cell;
@@ -721,7 +713,6 @@ void faceDeadlines() {
     };
     expectTimeout([&](auto& deadline) { impl::clearance(cell, deadline); });
     expectTimeout([&](auto& deadline) { impl::reach(cell, cell.first, cell.last, 0, deadline); });
-    expectTimeout([&](auto& deadline) { impl::guide({cell}, 0.1, deadline); });
     expectTimeout([&](auto& deadline) {
         impl::Jets scratch;
         impl::cellField(cell, cell.first, {}, scratch, true, &deadline);

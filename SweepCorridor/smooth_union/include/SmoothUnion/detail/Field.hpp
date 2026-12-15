@@ -360,12 +360,12 @@ struct HullAccess;
 
 namespace SmoothUnion {
 
-/** @brief 不可变的严格内接 C² 并集场与独立三次引导线；并发查询不共享工作区。 */
+/** @brief 不可变的严格内接 C² 并集场，并发查询不共享工作区。 */
 class Corridor {
     friend class Generator;
     friend struct detail::HullAccess;
     std::vector<Cell> cells_;
-    std::vector<std::array<Vec3, 4>> spine_;
+    std::size_t primary_count_ = 0;
     std::vector<std::size_t> auxiliary_ends_; ///< 各主单元的同框辅助单元连续区间右开端点。
     double blend_ = 0;
 
@@ -605,10 +605,10 @@ public:
 
     /**
      * @brief 统计沿种子依次排列的主单元。
-     * @return 与引导线段数相同，空走廊为零。
+     * @return 保护弦的数量，前缀中前一段 last 等于后一段 first，空走廊为零。
      */
     std::size_t primaryCellCount() const {
-        return spine_.size();
+        return empty() ? 0 : primary_count_;
     }
 
     /**
@@ -661,14 +661,6 @@ public:
      */
     const std::vector<Cell>& cells() const {
         return cells_;
-    }
-
-    /**
-     * @brief 读取独立的分段 C¹ 三次 Bézier 引导线，不参与场求值。
-     * @return 每段四个世界控制点（米），引用寿命随走廊，空走廊无段。
-     */
-    const std::vector<std::array<Vec3, 4>>& spine() const {
-        return spine_;
     }
 
     /**

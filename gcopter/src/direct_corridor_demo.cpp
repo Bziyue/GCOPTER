@@ -101,19 +101,38 @@ auto generateSafely(Generate generate) {
     }
 }
 
-/** @brief 逐段采样 W 自身的三次 Bézier 引导线，相邻段只保留一次公共端点。 */
+/**
+ * @brief 按段内相对秒采样通过双认证的五阶样条，接缝只输出一次。
+ * @param[in] corridor 与地图同一世界系的只读走廊。
+ * @return 自有世界坐标点列（米），初始化失败或未获证时返回主单元保护折线，空走廊返回空列。
+ */
 std::vector<Vec3> sampleGuide(const SmoothUnion::Corridor& corridor) {
-    std::vector<Vec3> guide;
-    for (const auto& curve : corridor.spine()) {
-        const double length = (curve[1] - curve[0]).norm() + (curve[2] - curve[1]).norm() +
-                              (curve[3] - curve[2]).norm();
-        const int steps = static_cast<int>(std::clamp(std::ceil(length / 0.1), 8.0, 128.0));
-        for (int index = guide.empty() ? 0 : 1; index <= steps; ++index) {
-            const double time = static_cast<double>(index) / steps;
-            const double rest = 1 - time;
-            guide.push_back(rest * rest * rest * curve[0] + 3 * rest * rest * time * curve[1] +
-                            3 * rest * time * time * curve[2] + time * time * time * curve[3]);
+    if (corridor.empty()) {
+        return {};
+    }
+    std::vector<Vec3> guide{corridor.cells().front().first};
+    const auto initial = SmoothUnion::initializeSpline<5>(corridor);
+    if (!initial || !initial.feasible) {
+        for (std::size_t index = 0; index < corridor.primaryCellCount(); ++index) {
+            guide.push_back(corridor.cells()[index].last);
         }
+        return guide;
+    }
+
+    // 按弦长控制显示密度，段末使用精确航点避免求值舍入偏移。
+
+    constexpr double spacing_m = 0.1;
+    constexpr double min_steps = 8;
+    constexpr double max_steps = 128;
+    for (const auto piece : initial.spline.polynomial()) {
+        const auto index = piece.index();
+        const auto& end = initial.waypoints[index + 1];
+        const double length_m = (end - initial.waypoints[index]).norm();
+        const int steps = static_cast<int>(std::clamp(std::ceil(length_m / spacing_m), min_steps, max_steps));
+        for (int step = 1; step < steps; ++step) {
+            guide.push_back(piece.evaluateLocal(piece.duration() * (static_cast<double>(step) / steps)));
+        }
+        guide.push_back(end);
     }
     return guide;
 }

@@ -94,11 +94,11 @@ h3_measure baseline.csv candidate.csv seed.xyz samples
 在已构建并加载 `gcopter`、`mockamap` 和 SweepCorridor 的工作区运行 `gcopter/tools/run_direct_demo.sh scene:=perlin` 或 `gcopter/tools/run_direct_demo.sh scene:=maze`。用 RViz2 顶部的 **2D Goal Pose** 依次选起点、终点。节点只搜索一次，随后用同一地图、种子折线、世界边界和净空参数依次生成三条走廊，无需切换算法：
 
 - **H3（红色）**：实体体素上的 C¹ 扫掠走廊，可单独查看截面与中心线。
-- **W 光滑并集（翠绿）**：使用同一批体素中心构建独立的 `SmoothUnion::ObstacleMap`，按局部框采样 `Φ(x) = 0`。名义步长随总面数在 0.16–0.23 米间调整，薄框按最小边长的四分之一进一步细化。稠密格点按凸体内外界逐行判号，放不下时改用稀疏索引。变号边用真实端点微分插值并共享交点。超出格点、交点或面数预算时降采样，累计超时则停止。三角面仅用于显示，碰撞判定用解析场。深绿线来自 `spine()` 的独立三次 Bézier 引导线，并非网格的扫掠轴。
+- **W 光滑并集（翠绿）**：使用同一批体素中心构建独立的 `SmoothUnion::ObstacleMap`，按局部框采样 `Φ(x) = 0`。名义步长随总面数在 0.16–0.23 米间调整，薄框按最小边长的四分之一进一步细化。稠密格点按凸体内外界逐行判号，放不下时改用稀疏索引。变号边用真实端点微分插值并共享交点。超出格点、交点或面数预算时降采样，累计超时则停止。三角面仅用于显示，碰撞判定用解析场。深绿线显示 `SmoothUnion::initializeSpline<5>` 通过连续双认证的五阶初始样条。求解失败或未通过认证时，按主单元顺序连接保护弦。
 - **FIRI（蓝色）**：使用同一地图的体素中心，按体素外接球侵蚀凸多面体。
 
 左侧面板可独立开关各图层。三列显示生成耗时（毫秒），不包括路径搜索或 W 网格提取；失败项显示 `—`，不影响其他结果。点击**重新选点**或开始下一条路径会清空旧图层和计时。
 
-`/direct_demo/smooth_union_corridor` 发布三角面，`/direct_demo/smooth_union_guide` 发布引导线。`/direct_demo/status` 为 JSON，完成时与 `/direct_demo/metrics` 和请求目录下的 `metrics.json` 一致：`status` 保留 H3 结果，`w_ready` 与 `firi_ready` 独立表示另外两路是否就绪，`w_mesh_ms` 和 `w_triangles` 单列提取耗时和面数。W 引导线同步保存为 `w_guide.xyz`。运行 `prlimit --as=8589934592 python3 gcopter/tests/h3_demo_smoke.py` 可无界面核验两种场景的发布、导出和重置。
+`/direct_demo/smooth_union_corridor` 发布三角面，`/direct_demo/smooth_union_guide` 发布上述样条采样点或保护折线。`/direct_demo/status` 为 JSON，完成时与 `/direct_demo/metrics` 和请求目录下的 `metrics.json` 一致：`status` 保留 H3 结果，`w_ready` 与 `firi_ready` 独立表示另外两路是否就绪，`w_mesh_ms` 和 `w_triangles` 单列提取耗时和面数。W 引导线同步保存为 `w_guide.xyz`。运行 `prlimit --as=8589934592 python3 gcopter/tests/h3_demo_smoke.py` 可无界面核验两种场景的发布、导出和重置。
 
 在 `gcopter` 配置时指定 `-DGCOPTER_BUILD_CORRIDOR_BENCHMARK=ON` 还可构建 `h3_firi_overlap`，对导出的走廊做同输入 FIRI 重叠测量。
