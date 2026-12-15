@@ -1,7 +1,6 @@
 #pragma once
 
-#include "Inflation.hpp"
-#include <SplineTrajectory/SplineTrajectory.hpp>
+#include "SplineHull.hpp"
 #include <new>
 #include <numeric>
 #include <utility>
@@ -84,6 +83,8 @@ struct SplineInitOptions {
     std::size_t max_segments = 160;
     double budget_ms = 100.0; ///< 包含居中、求解和校验。
 
+    SplineHullCertOptions hull; ///< 与外层安全余量取较大值，受总时限约束。
+
     /** @brief 校验样条参数。 @return 分段、时限及求解器行数范围均有效时为真。 */
     bool isValid() const {
         for (double value : {nominal_speed, min_segment_length, max_segment_length, clearance_length_ratio,
@@ -92,14 +93,14 @@ struct SplineInitOptions {
                 return false;
             }
         }
-        return centering.isValid() && min_segment_length <= max_segment_length && max_adjacent_ratio >= 1 &&
+        return centering.isValid() && hull.isValid() && min_segment_length <= max_segment_length && max_adjacent_ratio >= 1 &&
                std::isfinite(safety_margin) && safety_margin >= 0 && check_samples_per_segment >= 2 &&
                max_refinement_rounds >= 0 && max_segments > 0 &&
                max_segments <= std::numeric_limits<int>::max() / 8;
     }
 };
 
-/** @brief 初始样条和最后一轮校验结果，成功构造与采样可行分别报告。 */
+/** @brief 初始样条和最后一轮校验结果，成功构造与连续认证分别报告。 */
 template <int Order>
 struct SplineInitResult {
     Status status = Status::InvalidInput;
@@ -112,9 +113,14 @@ struct SplineInitResult {
     double min_clearance = 0;
     int refinement_rounds = 0;
     bool feasible = false;
+    bool polytope_certified = false;
+    bool field_certified = false;
+    double max_phi_bound = detail::infinity;
+    std::size_t certified_pieces = 0;
+    int max_subdivision_depth = 0;
     double elapsed_ms = 0;
 
-    /** @brief 检查求解状态。 @return 产出有效样条时为真，另查 feasible 判断采样可行性。 */
+    /** @brief 检查求解状态。 @return 产出有效样条时为真，另查 feasible 判断连续可行性。 */
     explicit operator bool() const {
         return status == Status::Success;
     }
@@ -180,6 +186,7 @@ inline int subdivisions(double count) {
 inline std::vector<Vec3> resample(const Corridor& corridor, double spacing, Deadline& deadline) {
     CenteredPath table;
     std::vector<std::size_t> seams;
+    seams.reserve(corridor.spine().size());
     append(table, corridor.spine().front().front());
     for (const auto& c : corridor.spine()) {
         deadline.check();
@@ -199,12 +206,17 @@ inline std::vector<Vec3> resample(const Corridor& corridor, double spacing, Dead
         seams.push_back(table.points.size() - 1);
     }
     std::vector<Vec3> points{table.points.front()};
+    points.reserve(table.points.size() / 4 + seams.size() + 1);
+    std::size_t seam = 0;
+    std::size_t segment = 1;
     double begin = 0;
     for (std::size_t i = 1; i < table.points.size(); ++i) {
         deadline.obstacle();
         const auto& q = table.points;
-        if (i + 1 < q.size() && !std::binary_search(seams.begin(), seams.end(), i) &&
-            (q[i] - q[i - 1]).dot(q[i + 1] - q[i]) >= 0) {
+        while (seams[seam] < i) {
+            ++seam;
+        }
+        if (i < seams[seam] && (q[i] - q[i - 1]).dot(q[i + 1] - q[i]) >= 0) {
             continue;
         }
         const double end = table.arc_lengths[i];
@@ -214,7 +226,13 @@ inline std::vector<Vec3> resample(const Corridor& corridor, double spacing, Dead
         }
         for (int j = 1; j < n; ++j) {
             deadline.obstacle();
-            points.push_back(at(table, std::lerp(begin, end, static_cast<double>(j) / n)));
+            const double s = std::lerp(begin, end, static_cast<double>(j) / n);
+            const auto& arc = table.arc_lengths;
+            while (segment < i && arc[segment] <= s) {
+                ++segment;
+            }
+            const double t = (s - arc[segment - 1]) / (arc[segment] - arc[segment - 1]);
+            points.push_back(q[segment - 1] + t * (q[segment] - q[segment - 1]));
         }
         points.push_back(q[i]);
         begin = end;
@@ -228,16 +246,29 @@ inline std::vector<Vec3> resample(const Corridor& corridor, double spacing, Dead
  * @param points 等弧长采样点，首尾固定。
  * @param options 居中参数。
  * @param deadline 居中时限。
+ * @return 最后接受位置的场微分，直接用于清距统计。
  */
-inline void relax(const Corridor& corridor, std::vector<Vec3>& points,
-                  const CenteredPathOptions& options, Deadline& deadline) {
+inline std::vector<FieldJet> relax(const Corridor& corridor, std::vector<Vec3>& points,
+                                   const CenteredPathOptions& options, Deadline& deadline) {
     auto next = points;
+    std::vector<FieldJet> jets(points.size());
+    std::vector<int> hints(points.size());
+    std::vector<unsigned char> deferred(points.size(), 0);
+    int hint = -1;
+    for (std::size_t i = 0; i < points.size(); ++i) {
+        deadline.check();
+        jets[i] = HullAccess::query(corridor, points[i], hint, deadline);
+        hints[i] = hint;
+    }
     for (int pass = 0; pass < options.iterations; ++pass) {
         deadline.check();
+        bool converged = true;
         // 后半程逐渐交给弹性平滑，降低相邻单元法向交替对高阶导数的激励。
         const double fade = std::min(1.0, 2.0 * (options.iterations - pass) / options.iterations);
         for (std::size_t i = 1; i + 1 < points.size(); ++i) {
-            deadline.check();
+            if ((i & 7) == 0) {
+                deadline.check();
+            }
             const Vec3& q = points[i];
             next[i] = q;
             const Vec3 left = q - points[i - 1];
@@ -247,12 +278,17 @@ inline void relax(const Corridor& corridor, std::vector<Vec3>& points,
             if (a == 0 || b == 0 || left.dot(right) <= -0.99 * a * b) {
                 continue;
             }
-            const Vec3 tangent = (left / a + right / b).normalized();
-            const FieldJet jet = corridor.query(q);
-            const Vec3 normal = jet.gradient - tangent.dot(jet.gradient) * tangent;
+            const auto& jet = jets[i];
             const double deficit = std::max(0.0, options.preferred_clearance + jet.value);
             const Vec3 smooth = (a * right - b * left) / (a + b);
-            Vec3 step = options.smooth_weight * smooth - fade * fade * fade * options.center_weight * deficit * normal;
+            Vec3 step = options.smooth_weight * smooth;
+            if (deficit > 0 && options.center_weight > 0) {
+                const Vec3 tangent = (left / a + right / b).normalized();
+                const Vec3 normal = jet.gradient - tangent.dot(jet.gradient) * tangent;
+                step -= fade * fade * fade * options.center_weight * deficit * normal;
+                // 推力随轮次衰减，当前抵消不代表下一轮也静止。
+                converged = false;
+            }
             const double size = step.norm();
             if (!std::isfinite(size)) {
                 throw Failure{Status::NumericalFailure, "non-finite centering step"};
@@ -261,19 +297,49 @@ inline void relax(const Corridor& corridor, std::vector<Vec3>& points,
                 continue;
             }
             step *= std::min(1.0, 0.4 * std::min(a, b) / size);
+            converged = false;
             for (int retry = 0; retry < 10; ++retry) {
-                deadline.check();
+                if (retry != 0) {
+                    deadline.check();
+                }
                 const Vec3 trial = q + step;
-                const double value = corridor.query(trial).value;
-                if (value < 0 && value <= std::max(jet.value, -options.min_clearance)) {
+                // 1-Lipschitz 球仍完全位于推力饱和区时，只传播场值上界。退出球时立即恢复精确查询。
+                if (deficit == 0 && trial.cwiseAbs().maxCoeff() < high_coord_threshold) {
+                    const double movement = (trial - q).norm();
+                    const double roundoff = 32 * hull::eps * (1 + std::abs(jet.value) + movement);
+                    // 每次都向上扩张。若移动距离接近场值本身的 ULP，必须实查。
+                    const double upper = (jet.value + movement) + (1e-8 + roundoff);
+                    if (movement > roundoff && upper < -options.preferred_clearance) {
+                        next[i] = trial;
+                        jets[i].value = upper;
+                        deferred[i] = 1;
+                        break;
+                    }
+                }
+                hint = hints[i];
+                const auto candidate = HullAccess::query(corridor, trial, hint, deadline);
+                if (candidate.value < 0 && candidate.value <= std::max(jet.value, -options.min_clearance)) {
                     next[i] = trial;
+                    jets[i] = candidate;
+                    hints[i] = hint;
+                    deferred[i] = 0;
                     break;
                 }
                 step *= 0.5;
             }
         }
         points.swap(next);
+        if (converged) {
+            break;
+        }
     }
+    for (std::size_t i = 0; i < points.size(); ++i) {
+        if (deferred[i]) {
+            deadline.check();
+            jets[i] = HullAccess::query(corridor, points[i], hints[i], deadline);
+        }
+    }
+    return jets;
 }
 
 } // namespace detail::spline
@@ -287,21 +353,24 @@ inline void relax(const Corridor& corridor, std::vector<Vec3>& points,
 inline CenteredPath buildCenteredPath(const Corridor& corridor, const CenteredPathOptions& options = {}) {
     const auto start = detail::Clock::now();
     CenteredPath result;
-    try {
+    detail::runSpline(result, "centering deadline exceeded", [&] {
         if (!options.isValid() || corridor.empty() || corridor.spine().empty()) {
             throw detail::Failure{Status::InvalidInput, "invalid centering options or empty corridor"};
         }
         detail::Deadline deadline(options.budget_ms, start);
         auto points = detail::spline::resample(corridor, options.sample_spacing, deadline);
-        detail::spline::relax(corridor, points, options, deadline);
+        const auto jets = detail::spline::relax(corridor, points, options, deadline);
         CenteredPath path;
-        for (const auto& q : points) {
+        path.points.reserve(points.size());
+        path.arc_lengths.reserve(points.size());
+        path.clearances.reserve(points.size());
+        for (std::size_t i = 0; i < points.size(); ++i) {
             deadline.check();
-            const double depth = -corridor.query(q).value;
+            const double depth = -jets[i].value;
             if (!(depth > 0) || !std::isfinite(depth)) {
                 throw detail::Failure{Status::VerificationFailed, "centered point outside corridor"};
             }
-            detail::spline::append(path, q);
+            detail::spline::append(path, points[i]);
             if (path.clearances.size() < path.points.size()) {
                 path.clearances.push_back(depth);
             }
@@ -312,16 +381,7 @@ inline CenteredPath buildCenteredPath(const Corridor& corridor, const CenteredPa
         deadline.check();
         path.status = Status::Success;
         result = std::move(path);
-    } catch (const detail::DeadlineExceeded&) {
-        result.status = Status::Timeout;
-        result.message = "centering deadline exceeded";
-    } catch (const std::bad_alloc&) {
-        result.status = Status::Capacity;
-        result.message = "out of memory";
-    } catch (const detail::Failure& failure) {
-        result.status = failure.status;
-        result.message = failure.message;
-    }
+    });
     result.elapsed_ms = detail::elapsedMs(start);
     return result;
 }
@@ -641,6 +701,8 @@ void retime(SplineInitResult<Order>& result, Deadline& deadline) {
         return;
     }
     const double total = std::accumulate(times.begin(), times.end(), 0.0);
+    SplineOfOrder<Order> candidate;
+    std::vector<double> trial(times.size());
     for (int pass = 0; pass < 3; ++pass) {
         deadline.check();
         const auto& spline = result.spline;
@@ -656,7 +718,6 @@ void retime(SplineInitResult<Order>& result, Deadline& deadline) {
             return;
         }
         bool accepted = false;
-        std::vector<double> trial = times;
         for (double step = 0.12; step >= 0.0075; step *= 0.5) {
             deadline.check();
             for (std::size_t i = 0; i < times.size(); ++i) {
@@ -675,11 +736,12 @@ void retime(SplineInitResult<Order>& result, Deadline& deadline) {
             if (prefix + trial.back() != total) {
                 continue;
             }
-            SplineOfOrder<Order> candidate(trial, spline.waypoints(), 0.0, spline.boundary());
-            checkSolution<Order>(candidate, deadline);
-            if (candidate.energy() < energy) {
+            candidate.update(trial, spline.waypoints(), 0.0, spline.boundary());
+            deadline.check();
+            if (candidate.isValid() && candidate.energy() < energy) {
+                checkSolution<Order>(candidate, deadline);
                 times.swap(trial);
-                result.spline = std::move(candidate);
+                std::swap(result.spline, candidate);
                 accepted = true;
                 break;
             }
@@ -714,85 +776,142 @@ double speedBound(const Piece& piece) {
 }
 
 /**
- * @brief 校验节点、段内均匀样本及导数由正转负的局部峰值。
+ * @brief 只为未获证的原段加密诊断。两端场值均值加可达弧长的一半界定区间峰值。
+ * @tparam Order 样条次数。
+ * @param piece 未通过认证的原段。
+ * @param peak 已观测的全局峰值，由采样回调更新。
+ * @param measure 带时限和采样容量检查的回调。
+ */
+template <int Order>
+void diagnosePeak(const auto& piece, const double& peak, const auto& measure) {
+    const double speed = speedBound<Order>(piece);
+    const auto inspect = [&](auto&& self, double a, double b, double fa, double fb, int depth) -> void {
+        if (depth == 0 || std::midpoint(fa, fb) + 0.5 * speed * (b - a) <= peak) {
+            return;
+        }
+        const double mid = std::midpoint(a, b);
+        const double value = measure(piece, mid).value;
+        self(self, a, mid, fa, value, depth - 1);
+        self(self, mid, b, value, fb, depth - 1);
+    };
+    const double end = piece.duration();
+    const double first = measure(piece, 0).value;
+    const double last = measure(piece, end).value;
+    inspect(inspect, 0, end, first, last, 10);
+}
+
+/**
+ * @brief 以连续证书驱动细分。等时网格保留实测净空统计，只精化最有可能达到全局峰值的区间。
  * @param corridor 解析场。
  * @param options 期望深度和每段检查密度。
  * @param result 刚求解的样条及本轮统计。
  * @param deadline 初始化时限。
- * @return 与段号对应的过冲标记。
+ * @param start 初始化起始时刻。
+ * @return 与段号对应的细分标记。
  */
 template <int Order>
 std::vector<bool> verify(const Corridor& corridor, const SplineInitOptions& options,
-                         SplineInitResult<Order>& result, Deadline& deadline) {
+                         SplineInitResult<Order>& result, Deadline& deadline, Clock::time_point start) {
+    auto hull_options = options.hull;
+    hull_options.safety_margin = std::max(hull_options.safety_margin, options.safety_margin);
+    hull_options.budget_ms = std::min(hull_options.budget_ms, options.budget_ms - elapsedMs(start));
+    deadline.check();
     const auto& poly = result.spline.polynomial();
-    std::vector<bool> split;
-    std::vector<double> depths;
-    result.max_phi = -infinity;
+    const auto cert = certifySplineHull(corridor, poly, hull_options);
+    deadline.check();
+    if (!cert && cert.status != Status::VerificationFailed) {
+        throw Failure{cert.status, "spline hull certification failed"};
+    }
+    result.polytope_certified = cert.polytope_certified;
+    result.field_certified = cert.field_certified;
+    result.max_phi_bound = cert.max_phi_bound;
+    result.max_subdivision_depth = cert.max_subdivision_depth;
+    result.max_phi = cert.max_sampled_phi;
+    result.certified_pieces = 0;
+    std::vector<bool> split(result.durations.size(), false);
+    for (const auto& leaf : cert.pieces) {
+        deadline.obstacle();
+        if (leaf.field_certified && leaf.witness_cell >= 0) {
+            ++result.certified_pieces;
+        } else {
+            split[leaf.source_segment] = true;
+        }
+    }
     const auto samples = static_cast<std::size_t>(options.check_samples_per_segment);
     if (result.durations.size() > segmentLimit(options)) {
         throw Failure{Status::Capacity, "too many verification samples"};
     }
+    std::vector<double> depths;
     depths.reserve(result.durations.size() * samples + 1);
     std::size_t checks = 0;
-    for (const auto piece : poly) {
-        double peak = -infinity;
-        const auto measure = [&](double t) {
+    int hint = -1;
+    const auto measure = [&](const auto& piece, double t) {
+        if ((checks & 7) == 0) {
             deadline.check();
-            if (++checks > max_checks) {
-                throw Failure{Status::Capacity, "adaptive verification capacity exceeded"};
-            }
-            const FieldJet jet = corridor.query(piece.evaluateLocal(t));
-            const double slope = jet.gradient.dot(piece.evaluateLocal(t, 1));
-            if (!std::isfinite(jet.value) || !std::isfinite(slope)) {
-                throw Failure{Status::NumericalFailure, "non-finite spline sample"};
-            }
-            peak = std::max(peak, jet.value);
-            return std::pair{jet.value, slope};
-        };
-        // Φ 为 1-Lipschitz，两端场值均值加上可达弧长的一半给出区间峰值上界。
-        // 仅在可能漏检时加密，限制递归深度，结果仍为采样诊断。
-        const double speed = speedBound<Order>(piece);
-        const auto inspect = [&](auto&& self, double a, double b, double fa, double fb, int depth) -> void {
-            const double threshold = std::max(peak, -options.safety_margin);
-            if (depth == 0 || std::midpoint(fa, fb) + 0.5 * speed * (b - a) <= threshold) {
-                return;
-            }
-            const double mid = std::midpoint(a, b);
-            const double value = measure(mid).first;
-            self(self, a, mid, fa, value, depth - 1);
-            self(self, mid, b, value, fb, depth - 1);
-        };
-        double previous = 0;
-        double last_value = 0;
+        }
+        if (++checks > max_checks) {
+            throw Failure{Status::Capacity, "adaptive verification capacity exceeded"};
+        }
+        const auto jet = HullAccess::query(corridor, piece.evaluateLocal(t), hint, deadline);
+        if (!std::isfinite(jet.value)) {
+            throw Failure{Status::NumericalFailure, "non-finite spline sample"};
+        }
+        result.max_phi = std::max(result.max_phi, jet.value);
+        if (jet.value > -hull_options.safety_margin) {
+            split[piece.index()] = true;
+            result.field_certified = false;
+        }
+        return jet;
+    };
+    int best_segment = -1;
+    double best_begin = 0;
+    double best_end = 0;
+    double best_peak = -infinity;
+    for (const auto piece : poly) {
         double last = 0;
+        double previous = 0;
         for (std::size_t j = 0; j <= samples; ++j) {
             const double t = piece.duration() * (static_cast<double>(j) / samples);
-            const auto [value, slope] = measure(t);
-            if (j != 0 || split.empty()) {
-                depths.push_back(-value);
+            const auto jet = measure(piece, t);
+            if (j != 0 || piece.index() == 0) {
+                depths.push_back(-jet.value);
             }
-            // 中位数只统计等时样本，峰值细化不增加局部的统计权重。
+            const double slope = jet.gradient.dot(piece.evaluateLocal(t, 1));
+            if (!std::isfinite(slope)) {
+                throw Failure{Status::NumericalFailure, "non-finite spline slope"};
+            }
             if (previous > 0 && slope < 0) {
-                double lo = last;
-                double hi = t;
-                for (int k = 0; k < 12; ++k) {
-                    const double mid = std::midpoint(lo, hi);
-                    if (measure(mid).second > 0) {
-                        lo = mid;
-                    } else {
-                        hi = mid;
-                    }
+                // 割线预测驻点，只用于统计排名。安全判定始终取上面的连续证书。
+                const double u = previous / (previous - slope);
+                const double peak = measure(piece, std::lerp(last, t, u)).value;
+                if (peak > best_peak) {
+                    best_peak = peak;
+                    best_segment = piece.index();
+                    best_begin = last;
+                    best_end = t;
                 }
             }
-            if (j != 0) {
-                inspect(inspect, last, t, last_value, value, 6);
-            }
             previous = slope;
-            last_value = value;
             last = t;
         }
-        split.push_back(peak > -options.safety_margin);
-        result.max_phi = std::max(result.max_phi, peak);
+    }
+    if (!cert) {
+        for (const auto piece : poly) {
+            if (split[piece.index()]) {
+                diagnosePeak<Order>(piece, result.max_phi, measure);
+            }
+        }
+    }
+    if (best_segment >= 0) {
+        const auto piece = poly[best_segment];
+        for (int k = 0; k < 12; ++k) {
+            const double mid = std::midpoint(best_begin, best_end);
+            if (measure(piece, mid).gradient.dot(piece.evaluateLocal(mid, 1)) > 0) {
+                best_begin = mid;
+            } else {
+                best_end = mid;
+            }
+        }
     }
     deadline.check();
     const auto mid = depths.begin() + depths.size() / 2;
@@ -803,7 +922,8 @@ std::vector<bool> verify(const Corridor& corridor, const SplineInitOptions& opti
         result.median_clearance = std::midpoint(*std::max_element(depths.begin(), mid), *mid);
     }
     result.min_clearance = -result.max_phi;
-    result.feasible = result.max_phi <= -options.safety_margin;
+    result.feasible = result.polytope_certified && result.field_certified &&
+                      result.max_phi <= -hull_options.safety_margin;
     deadline.check();
     return split;
 }
@@ -848,7 +968,7 @@ void refine(const std::vector<bool>& split, std::vector<double>& knots,
  * @param corridor 非空走廊，首末位置来自引导线。
  * @param boundary 世界坐标端点导数，默认静止。
  * @param options 居中、分段、时间分配和采样校验参数。
- * @return 成功构造时保留样条，feasible 仅表示最后一轮采样满足期望深度。
+ * @return 成功构造时保留样条，feasible 表示最后一轮连续双重认证通过。
  */
 template <int Order>
 SplineInitResult<Order> initializeSpline(const Corridor& corridor,
@@ -858,7 +978,7 @@ SplineInitResult<Order> initializeSpline(const Corridor& corridor,
     const auto start = detail::Clock::now();
     detail::Deadline deadline(options.budget_ms, start);
     SplineInitResult<Order> result;
-    try {
+    detail::runSpline(result, "spline initialization deadline exceeded", [&] {
         if (!options.isValid() || corridor.empty() || !boundary.start_velocity.allFinite() ||
             !boundary.end_velocity.allFinite() || !boundary.start_acceleration.allFinite() ||
             !boundary.end_acceleration.allFinite() || !boundary.start_jerk.allFinite() || !boundary.end_jerk.allFinite()) {
@@ -893,17 +1013,17 @@ SplineInitResult<Order> initializeSpline(const Corridor& corridor,
                 if (candidate.refinement_rounds == 0) {
                     init::retime(candidate, deadline);
                 }
-                const auto split = init::verify(corridor, options, candidate, deadline);
+                const auto split = init::verify(corridor, options, candidate, deadline, start);
                 if (candidate.feasible) {
                     break;
                 }
                 if (candidate.refinement_rounds >= options.max_refinement_rounds) {
-                    candidate.message = "sampled clearance not reached within refinement limit";
+                    candidate.message = "continuous clearance not certified within refinement limit";
                     break;
                 }
                 const auto next = split.size() + std::count(split.begin(), split.end(), true);
                 if (next > options.max_segments) {
-                    candidate.message = "sampled clearance not reached within segment capacity";
+                    candidate.message = "continuous clearance not certified within segment capacity";
                     break;
                 }
                 if (next > init::segmentLimit(options)) {
@@ -915,16 +1035,7 @@ SplineInitResult<Order> initializeSpline(const Corridor& corridor,
             candidate.status = Status::Success;
             result = std::move(candidate);
         }
-    } catch (const detail::DeadlineExceeded&) {
-        result.status = Status::Timeout;
-        result.message = "spline initialization deadline exceeded";
-    } catch (const std::bad_alloc&) {
-        result.status = Status::Capacity;
-        result.message = "out of memory";
-    } catch (const detail::Failure& failure) {
-        result.status = failure.status;
-        result.message = failure.message;
-    }
+    });
     result.elapsed_ms = detail::elapsedMs(start);
     return result;
 }

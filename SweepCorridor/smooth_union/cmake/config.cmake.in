@@ -1,8 +1,9 @@
 @PACKAGE_INIT@
 set(SmoothUnion_SPLINE_HEADER "${PACKAGE_PREFIX_DIR}/include/SmoothUnion/vendor/SplineTrajectory/SplineTrajectory.hpp")
-if(NOT EXISTS "${SmoothUnion_SPLINE_HEADER}")
+set(SmoothUnion_HULL_HEADER "${PACKAGE_PREFIX_DIR}/include/SmoothUnion/vendor/SplineTrajectory/SplineConvexHull.hpp")
+if(NOT EXISTS "${SmoothUnion_SPLINE_HEADER}" OR NOT EXISTS "${SmoothUnion_HULL_HEADER}")
     set(SmoothUnion_FOUND FALSE)
-    set(SmoothUnion_NOT_FOUND_MESSAGE "Missing bundled spline header: ${SmoothUnion_SPLINE_HEADER}")
+    set(SmoothUnion_NOT_FOUND_MESSAGE "Missing bundled spline header. Expected ${SmoothUnion_SPLINE_HEADER} and ${SmoothUnion_HULL_HEADER}")
     return()
 endif()
 include(CMakeFindDependencyMacro)

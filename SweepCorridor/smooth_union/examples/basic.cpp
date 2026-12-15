@@ -22,16 +22,28 @@ int main() {
     boundary.start_velocity = {0.5, 0, 0};
     SplineInitOptions init;
     init.nominal_speed = 3.0;
+    init.safety_margin = 0.02;
     const auto initial = initializeSpline<5>(result.corridor, boundary, init);
     if (!initial) {
         std::cerr << statusName(initial.status) << " " << initial.message << '\n';
         return 3;
     }
     std::cout << "segments = " << initial.spline.numSegments() << ", duration = "
-              << initial.spline.duration() << " s, sampled max phi = " << initial.max_phi << " m\n";
+              << initial.spline.duration() << " s, sampled max phi = " << initial.max_phi
+              << " m, certified upper bound = " << initial.max_phi_bound << " m\n";
     if (!initial.feasible) {
         std::cerr << initial.message << '\n';
         return 4;
     }
+    // 优化器修改样条后可以独立重新认证。这里用另一种基函数交叉验证。
+    SplineHullCertOptions proof;
+    proof.safety_margin = init.safety_margin;
+    proof.basis = SplineTrajectory::ConvexHullBasis::MINVO;
+    const auto cert = certifySplineHull(result.corridor, initial.spline, proof);
+    if (!cert) {
+        std::cerr << cert.message << '\n';
+        return 5;
+    }
+    std::cout << "MINVO leaves = " << cert.pieces.size() << ", depth = " << cert.max_subdivision_depth << '\n';
     return 0;
 }

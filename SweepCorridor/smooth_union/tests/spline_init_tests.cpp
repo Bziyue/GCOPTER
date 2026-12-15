@@ -349,6 +349,436 @@ void checkEdges() {
     assert(back.waypoints.front() == back.waypoints.back() && back.waypoints[1].x() > 0);
 }
 
+using Basis = SplineTrajectory::ConvexHullBasis;
+using Polynomial = SplineTrajectory::PPolyND<3>;
+
+/** @brief 生成任意次数的三维幂基单段，起始时刻特意取非零。 @param rows 升幂系数。 @return 时长一秒的多项式。 */
+Polynomial curve(const Path& rows) {
+    Polynomial::CoefficientMatrix coefficients(rows.size(), 3);
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        coefficients.row(i) = rows[i].transpose();
+    }
+    return Polynomial({2, 3}, coefficients, static_cast<int>(rows.size()));
+}
+
+/**
+ * @brief 独立复查叶子无缝覆盖全时轴，逐点比对硬面见证和连续上界。
+ * @param c 被认证走廊。
+ * @param poly 分段多项式。
+ * @param cert 认证结果。
+ * @param margin 要求的净空。
+ */
+void checkLeaves(const Corridor& c, const auto& poly, const SplineHullCertResult& cert, double margin) {
+    assert(cert && cert.polytope_certified && cert.field_certified && !cert.observed_violation);
+    assert(cert.max_phi_bound <= -margin && !cert.pieces.empty());
+    int segment = 0;
+    double begin = 0;
+    for (const auto& leaf : cert.pieces) {
+        assert(leaf.source_segment == segment && leaf.begin == begin && leaf.end > begin);
+        assert(leaf.field_certified && leaf.max_phi_bound <= cert.max_phi_bound);
+        assert(leaf.witness_cell >= 0 && static_cast<std::size_t>(leaf.witness_cell) < c.cellCount());
+        const auto& cell = c.cells()[leaf.witness_cell];
+        const auto piece = poly[segment];
+        for (int j = 0; j <= 64; ++j) {
+            const double t = std::lerp(begin, leaf.end, j / 64.0) * piece.duration();
+            const Vec3 x = piece.evaluateLocal(t);
+            assert(c.query(x).value <= leaf.max_phi_bound);
+            for (std::size_t i = 0; i < cell.faceCount(); ++i) {
+                assert(cell.face(i).signedDistance(x) < 0);
+            }
+        }
+        begin = leaf.end;
+        if (begin == 1) {
+            ++segment;
+            begin = 0;
+        }
+    }
+    assert(segment == poly.numSegments() && begin == 0);
+}
+
+/** @brief 验证静止单段、初始化内嵌证书及独立样条与固定容量多项式入口。 */
+template <int Order>
+void checkOrders() {
+    const auto c = makeCorridor({{0, 0, 0}, {2, 0, 0}});
+    for (const auto basis : {Basis::Bezier, Basis::MINVO}) {
+        SplineInitOptions options;
+        options.hull.basis = basis;
+        options.safety_margin = 0.1;
+        const auto r = initializeSpline<Order>(c, {}, options);
+        assert(r && r.feasible && r.field_certified && r.polytope_certified);
+        assert(r.certified_pieces == 1 && r.max_subdivision_depth == 0);
+        assert(r.max_phi <= r.max_phi_bound && r.max_phi_bound <= -options.safety_margin);
+        assert(denseMaximum(c, r) <= r.max_phi_bound);
+        options.hull.safety_margin = options.safety_margin;
+        const auto cert = certifySplineHull(c, r.spline, options.hull);
+        checkLeaves(c, r.spline.polynomial(), cert, options.safety_margin);
+        assert(cert.max_phi_bound == r.max_phi_bound);
+        const auto direct = certifySplineHull(c, r.spline.polynomial(), options.hull);
+        assert(direct && direct.max_phi_bound == cert.max_phi_bound);
+    }
+}
+
+/** @brief 检查 MINVO 数值负权、单位和误差与转换余量，覆盖整个 0 到 7 阶表。 */
+void checkMinvo() {
+    for (int degree = 0; degree <= 7; ++degree) {
+        const auto& map = detail::hull::minvoMap(degree);
+        assert(map.inflation > 0 && map.inflation < 1e-5);
+        const Eigen::MatrixXd inverse = map.matrix.inverse();
+        for (int j = 0; j <= 1024; ++j) {
+            const double t = j / 1024.0;
+            Eigen::MatrixXd weights = inverse;
+            for (int k = degree; k > 0; --k) {
+                for (int i = 0; i < k; ++i) {
+                    weights.row(i) = ((1 - t) * weights.row(i) + t * weights.row(i + 1)).eval();
+                }
+            }
+            assert(weights.row(0).minCoeff() >= -map.negative);
+            assert(std::abs(weights.row(0).sum() - 1) <= map.unity);
+        }
+    }
+}
+
+/** @brief 跨单元直线需要细分；重叠区域的窄段只有全局球界能证明场深度。 */
+void checkSeams() {
+    const auto c = makeCorridor({{-5, 0, 0}, {5, 0, 0}}, 1);
+    assert(c.cellCount() == 2);
+    const auto line = curve({{-5, 0, 0}, {10, 0, 0}, Vec3::Zero(), Vec3::Zero()});
+    const auto curved = curve({{-5, 0, 0}, {0, 1.6, 0}, {30, -1.6, 0}, {-20, 0, 0}});
+    const Vec3 center(0, 1 - c.blendWidth() / 3, 0);
+    assert(c.query(center).value < 0);
+    assert(c.repairField(0, center).value > 0 && c.repairField(1, center).value > 0);
+    const auto bridge = curve({center, {0.0001, 0, 0}});
+    for (const auto basis : {Basis::Bezier, Basis::MINVO}) {
+        SplineHullCertOptions options;
+        options.basis = basis;
+        const auto cert = certifySplineHull(c, line, options);
+        checkLeaves(c, line, cert, 0);
+        assert(cert.max_subdivision_depth > 0 && cert.pieces.size() >= 2);
+        checkLeaves(c, curved, certifySplineHull(c, curved, options), 0);
+        const auto ball = certifySplineHull(c, bridge, options);
+        checkLeaves(c, bridge, ball, 0);
+        assert(ball.pieces.front().used_ball);
+        options.safety_margin = 0.1;
+        const auto shallow = certifySplineHull(c, bridge, options);
+        assert(!shallow && shallow.polytope_certified && !shallow.field_certified && shallow.observed_violation);
+        options.safety_margin = 0;
+        options.max_subdivision_depth = 0;
+        const auto unknown = certifySplineHull(c, line, options);
+        assert(!unknown && !unknown.observed_violation && unknown.status == Status::VerificationFailed);
+        options.max_subdivision_depth = 12;
+        options.max_leaves = 1;
+        assert(certifySplineHull(c, line, options).status == Status::Capacity);
+        options.budget_ms = 1e-12;
+        assert(certifySplineHull(c, line, options).status == Status::Timeout);
+    }
+    SplineHullCertOptions bad;
+    bad.max_subdivision_depth = -1;
+    assert(certifySplineHull(c, line, bad).status == Status::InvalidInput);
+    assert(certifySplineHull(c, Polynomial{}).status == Status::InvalidInput);
+    assert(certifySplineHull({}, line).status == Status::InvalidInput);
+    Path coefficients(10, Vec3::Zero());
+    coefficients.back().x() = 0.1;
+    const auto higher = curve(coefficients);
+    checkLeaves(c, higher, certifySplineHull(c, higher), 0);
+    coefficients.resize(66, Vec3::Zero());
+    coefficients.back().x() = 0.1;
+    const auto wide = curve(coefficients);
+    checkLeaves(c, wide, certifySplineHull(c, wide), 0);
+    bad = {};
+    bad.basis = Basis::MINVO;
+    assert(certifySplineHull(c, higher, bad).status == Status::InvalidInput);
+}
+
+/** @brief 端点安全但中间切过凹角，或仅在四分之一处越界，均不得授予证书。 */
+void checkViolations() {
+    const auto bend = makeCorridor({{0, 0, 0}, {4, 0, 0}, {4, 4, 0}}, 0.2);
+    const auto diagonal = curve({{0, 0, 0}, {4, 4, 0}, Vec3::Zero(), Vec3::Zero()});
+    const auto box = makeCorridor({{-1, 0, 0}, {1, 0, 0}}, 1);
+    const auto spike = curve({{0, 0, 0}, {0, 24, 0}, {0, -72, 0}, {0, 48, 0}});
+    for (const auto basis : {Basis::Bezier, Basis::MINVO}) {
+        SplineHullCertOptions options;
+        options.basis = basis;
+        assert(bend.contains(diagonal.evaluate(2)) && bend.contains(diagonal.evaluate(3)));
+        const auto corner = certifySplineHull(bend, diagonal, options);
+        assert(!corner && corner.observed_violation && corner.max_sampled_phi > 0);
+        assert(corner.max_subdivision_depth == 0 && !corner.polytope_certified);
+        assert(box.contains(spike.evaluate(2)) && box.contains(spike.evaluate(2.5)) && box.contains(spike.evaluate(3)));
+        const auto hidden = certifySplineHull(box, spike, options);
+        assert(!hidden && hidden.observed_violation && hidden.max_subdivision_depth == 1);
+        SplineInitOptions init;
+        init.hull.basis = basis;
+        Boundary boundary;
+        boundary.start_velocity.y() = 2;
+        const auto recovered = initializeSpline<5>(bend, boundary, init);
+        assert(recovered && recovered.feasible && recovered.refinement_rounds > 0);
+        checkLeaves(bend, recovered.spline.polynomial(), certifySplineHull(bend, recovered.spline, options), 0);
+    }
+}
+
+/** @brief 高坐标下正确处理平移后的控制点及邻近障碍分离面，错误提示编号不影响查询。 */
+void checkLargeHull() {
+    const Vec3 o(1e9, -1e9, 1e9);
+    const auto obstacles = ObstacleMap::fromPoints({o + Vec3(0, 1, 1)});
+    const Bounds bounds{o - Vec3::Constant(10), o + Vec3::Constant(10)};
+    Options options;
+    options.explore_rays = 0;
+    const auto g = Generator(options).generate({o - Vec3::UnitX(), o + Vec3::UnitX()}, obstacles, bounds);
+    assert(g && audit(g.corridor, obstacles, bounds, options));
+    const auto line = curve({o - Vec3::UnitX(), {2, 0, 0}, Vec3::Zero(), Vec3::Zero()});
+    const auto outside = curve({o + Vec3(0, 1, 1)});
+    for (auto basis : {Basis::Bezier, Basis::MINVO}) {
+        SplineHullCertOptions cert;
+        cert.basis = basis;
+        checkLeaves(g.corridor, line, certifySplineHull(g.corridor, line, cert), 0);
+        assert(!certifySplineHull(g.corridor, outside, cert));
+    }
+    const auto c = makeCorridor({{-6, 0, 0}, {0, 0, 0}, {0, 7, 0}, {6, 7, 0}}, 1);
+    for (int initial : {-1, 0, 1, 2, 999}) {
+        int hint = initial;
+        for (int j = 0; j <= 200; ++j) {
+            const Vec3 x(-6 + j * 0.05, 0.032 * j, 0.1);
+            const auto hinted = c.query(x, hint);
+            const auto plain = c.query(x);
+            assert(hinted.value == plain.value && hinted.gradient == plain.gradient);
+            assert(hint == c.witnessCell(x) && hint >= 0);
+            int expected = 0;
+            for (int i = 1; i < static_cast<int>(c.cellCount()); ++i) {
+                if (c.repairField(i, x).value < c.repairField(expected, x).value) {
+                    expected = i;
+                }
+            }
+            assert(hint == expected);
+        }
+    }
+}
+
+/** @brief 场值远大于控制点坐标时，硬面、圆角和连续界仍须向上包住端点。 */
+void checkWideFieldBounds() {
+    const Vec3 x(-1e7, 0, 0);
+    const Face face{Vec3::UnitX(), -std::ldexp(1.0, -31)};
+    const long double exact = static_cast<long double>(x.x()) - face.bound;
+    assert(detail::safeSignedDistance(face, x) >= exact);
+
+    // Horner 与控制点转换的加法次序不同，端点恰落在大框面距离的舍入分界处。
+    Polynomial::CoefficientMatrix rows = Polynomial::CoefficientMatrix::Zero(4, 3);
+    rows.col(0) << 0.59999999534338722, -0.4, -0.1, -0.1;
+    const Polynomial p({0, 1}, rows, 4);
+    const double ulp = x.x() - std::nextafter(x.x(), -detail::infinity);
+    const Bounds world{{x.x() - 0.2520001 - 2 * ulp, -4e7, -4e7}, Vec3::Constant(4e7)};
+    for (std::size_t count : {1, 2}) {
+        Options options;
+        options.explore_rays = 0;
+        options.local_range = 2e7;
+        options.local_progress = 1e7 / count;
+        const auto g = Generator(options).generate({x, Vec3::Zero()}, ObstacleMap::fromPoints({}), world);
+        assert(g && g.corridor.cellCount() == count && g.corridor.cells()[0].cap_width == ulp);
+        const double endpoint = g.corridor.query(p.evaluate(1)).value;
+        for (auto basis : {Basis::Bezier, Basis::MINVO}) {
+            SplineHullCertOptions proof;
+            proof.basis = basis;
+            const auto cert = certifySplineHull(g.corridor, p, proof);
+            assert(cert && endpoint <= cert.max_phi_bound);
+            proof.safety_margin = std::nextafter(-endpoint, detail::infinity);
+            assert(!certifySplineHull(g.corridor, p, proof));
+        }
+    }
+}
+
+/** @brief 秒幂基在高次中间步骤已经溢出，即使归一化控制点有限也不能授证。 */
+void checkHornerOverflow() {
+    const auto c = makeCorridor({{-1, 0, 0}, {1, 0, 0}});
+    Polynomial::CoefficientMatrix rows = Polynomial::CoefficientMatrix::Zero(308, 3);
+    rows.bottomRows(3).col(1).setConstant(1.78e308);
+    const Polynomial p({0, 0.1}, rows, 308);
+    assert(p.isValid() && !p.evaluate(0.05).allFinite());
+    const auto cert = certifySplineHull(c, p);
+    assert(cert.status == Status::NumericalFailure && !cert.message.empty());
+    assert(!cert.polytope_certified && !cert.field_certified && cert.pieces.empty());
+}
+
+/** @brief 大场值中的亚 ULP 试探步不得靠延迟求值累计越过清距下界。 */
+void checkDeferredClearance() {
+    Options options;
+    options.local_range = 2e9;
+    options.explore_rays = 0;
+    const Bounds world{Vec3::Constant(-3e9), Vec3::Constant(3e9)};
+    const Path seed{{0, 0, 0}, {4, 0, 0}, {4, 4, 0}};
+    const auto g = Generator(options).generate(seed, ObstacleMap::fromPoints({}), world);
+    assert(g);
+    CenteredPathOptions cfg;
+    cfg.sample_spacing = 20;
+    cfg.iterations = 0;
+    const auto raw = buildCenteredPath(g.corridor, cfg);
+    assert(raw && raw.points.size() == 3);
+    cfg.iterations = 16;
+    cfg.smooth_weight = 2e-7;
+    cfg.min_clearance = std::nextafter(raw.clearances[1], 0.0);
+    cfg.preferred_clearance = cfg.min_clearance;
+    const auto path = buildCenteredPath(g.corridor, cfg);
+    assert(path && path.clearances[1] >= cfg.min_clearance);
+    assert(path.clearances[1] == -g.corridor.query(path.points[1]).value);
+}
+
+/** @brief 左右半区间硬见证不同，一侧场深度不足只应撤销场证书。 */
+void checkPartialProof() {
+    const auto c = makeCorridor({{-5, 0, 0}, {5, 0, 0}}, 1);
+    for (double k : {4.8, 5.1}) {
+        for (bool reverse : {false, true}) {
+            const auto p = reverse ? curve({{-5, 0, 0}, {10, k, 0}, {0, -2 * k, 0}, {0, k, 0}}) :
+                                     curve({{-5, 0, 0}, {10, 0, 0}, {0, k, 0}, {0, -k, 0}});
+            SplineHullCertOptions options;
+            options.safety_margin = 0.2;
+            const auto cert = certifySplineHull(c, p, options);
+            assert(cert.status == Status::VerificationFailed && cert.observed_violation);
+            assert(cert.polytope_certified && !cert.field_certified);
+            assert(k != 4.8 || cert.pieces.size() == 2);
+            double begin = 0;
+            for (const auto& leaf : cert.pieces) {
+                assert(leaf.begin == begin && leaf.end > begin);
+                assert(leaf.witness_cell == (begin < 0.5 ? 0 : 1));
+                assert(leaf.field_certified == (reverse ? begin >= 0.5 : begin < 0.5));
+                begin = leaf.end;
+            }
+            assert(begin == 1);
+        }
+    }
+    // 第一段已经有明确反例，第二段耗尽叶预算或数值失效都必须保留反例。
+    Polynomial::CoefficientMatrix rows = Polynomial::CoefficientMatrix::Zero(8, 3);
+    rows(0, 1) = 2;
+    rows(4, 0) = -5;
+    rows(5, 0) = 10;
+    SplineHullCertOptions options;
+    options.max_leaves = 2;
+    for (Status status : {Status::Capacity, Status::NumericalFailure}) {
+        if (status == Status::NumericalFailure) {
+            rows(7, 0) = 1.78e308;
+        }
+        const Polynomial p({0, 1, 2}, rows, 4);
+        const auto cert = certifySplineHull(c, p, options);
+        assert(cert.status == status && cert.observed_violation && cert.max_sampled_phi > 0);
+        assert(!cert.message.empty() && !cert.polytope_certified && !cert.field_certified);
+        assert(cert.pieces.empty() && cert.max_phi_bound == detail::infinity);
+    }
+    // 首段消耗两次二分，右半区间回滚到父见证也不退回预算。
+    rows.setZero();
+    rows(0, 0) = -5;
+    rows(1, 0) = 10;
+    rows(2, 1) = 4.8;
+    rows(3, 1) = -4.8;
+    rows(4, 0) = -5;
+    rows(5, 0) = 10;
+    options.safety_margin = 0.2;
+    options.max_leaves = 4;
+    const Polynomial both({0, 1, 2}, rows, 4);
+    const auto exhausted = certifySplineHull(c, both, options);
+    assert(exhausted.status == Status::Capacity && exhausted.observed_violation);
+    options.max_leaves = 5;
+    const auto partial = certifySplineHull(c, both, options);
+    assert(partial.status == Status::VerificationFailed && partial.polytope_certified);
+    assert(partial.pieces.size() == 4 && !partial.field_certified);
+}
+
+/** @brief 恢复场值必须严格按实际双精度比较，提示顺序不改变并列取首。 */
+void checkWitnessRounding() {
+    Options options;
+    options.local_range = 1;
+    options.explore_rays = 0;
+    const auto map = ObstacleMap::fromPoints({{0.5, 0.9, 0}});
+    const Bounds world{Vec3::Constant(-30), Vec3::Constant(30)};
+    const auto g = Generator(options).generate({{-5, 0, 0}, {5, 0, 0}}, map, world);
+    assert(g && g.corridor.cellCount() == 2);
+    const auto& c = g.corridor;
+    for (const auto& x : Path{{0.018658141047424727, -0.1998, 0.2}, {0.01924666362444033, -0.1984, 0.2}}) {
+        const int expected = c.repairField(0, x).value <= c.repairField(1, x).value ? 0 : 1;
+        assert(c.witnessCell(x) == expected);
+        int hint = 1 - expected;
+        assert(c.query(x, hint).value == c.query(x).value && hint == expected);
+    }
+}
+
+/** @brief 两等分恰好漏掉三次曲线正峰，未认证段需独立加密诊断。 */
+void checkFailedPeak() {
+    const auto line = makeCorridor({{0, 0, 0}, {1, 0, 0}}, 1);
+    Boundary bc;
+    bc.start_velocity.y() = 13;
+    SplineInitOptions options;
+    options.check_samples_per_segment = 2;
+    options.max_refinement_rounds = 0;
+    options.hull.max_subdivision_depth = 0;
+    const auto result = initializeSpline<3>(line, bc, options);
+    assert(result && !result.feasible && result.max_phi > 0);
+    assert(std::abs(result.max_phi - denseMaximum(line, result)) < 1e-4);
+    assert(result.min_clearance == -result.max_phi);
+}
+
+/** @brief 预置即将到期的轮询计数，确定性验证树、单元面扫描和大活动集均可中断。 */
+void checkFieldDeadline() {
+    const auto interrupted = [](const auto& run) {
+        detail::Deadline timer(1, detail::Clock::now() - std::chrono::seconds(1));
+        for (int k = 0; k < 1023; ++k) {
+            timer.obstacle();
+        }
+        try {
+            run(timer);
+        } catch (const detail::DeadlineExceeded&) {
+            return true;
+        }
+        return false;
+    };
+    Options options;
+    options.explore_rays = 0;
+    options.local_progress = 0.0625;
+    const Bounds world{Vec3::Constant(-30), Vec3::Constant(30)};
+    const auto g = Generator(options).generate({{-5, 0, 0}, {5, 0, 0}}, ObstacleMap::fromPoints({}), world);
+    assert(g && g.corridor.cellCount() == 160);
+    const Vec3 x = Vec3::Zero();
+    int hint = -1;
+    assert(interrupted([&](auto& t) { detail::HullAccess::query(g.corridor, x, hint, t); }));
+    detail::Deadline timer(100);
+    const auto jet = detail::HullAccess::query(g.corridor, x, hint, timer);
+    const auto plain = g.corridor.query(x);
+    assert(jet.value == plain.value && jet.gradient == plain.gradient);
+    detail::Draft cell;
+    cell.face_width = 1;
+    cell.faces.resize(2048, Face{Vec3::UnitX(), 0});
+    detail::Jets jets;
+    assert(interrupted([&](auto& t) { detail::cellField(cell, x, {}, jets, false, &t); }));
+    for (int i = 0; i < 2048; ++i) {
+        jets.add(i * 1e-6, Vec3::UnitX());
+    }
+    assert(interrupted([&](auto& t) { detail::unionField(jets, 0, 1, &t); }));
+    assert(interrupted([&](auto& t) { detail::envelope(jets, 1, 2, 0, &t); }));
+}
+
+/** @brief 注入分配异常和诊断写入异常，验证三入口共用的状态映射不会再次抛出。 */
+void checkFailureMessages() {
+    SplineHullCertResult cert;
+    detail::runSpline(cert, "timeout", [] { throw std::bad_alloc{}; });
+    assert(cert.status == Status::Capacity && cert.message == "out of memory");
+    CenteredPath path;
+    detail::runSpline(path, "timeout", [] { throw std::length_error("too large"); });
+    assert(path.status == Status::Capacity && !path.message.empty());
+    struct RejectMessage {
+        void operator=(const char*) {
+            throw std::bad_alloc{};
+        }
+        void clear() noexcept {
+        }
+    };
+    struct ResultStub {
+        Status status = Status::Success;
+        RejectMessage message;
+    };
+    ResultStub failed;
+    detail::runSpline(failed, "timeout", [] {
+        throw detail::Failure{Status::NumericalFailure, "unrepresentable normalized polynomial"};
+    });
+    assert(failed.status == Status::NumericalFailure);
+    const auto invalid = certifySplineHull({}, Polynomial{});
+    assert(invalid.status == Status::InvalidInput && !invalid.message.empty());
+    assert(!buildCenteredPath({}).message.empty() && !initializeSpline<3>({}).message.empty());
+}
+
 } // namespace
 
 /** @brief 执行三阶、五阶和七阶初始化回归。 @return 全部断言通过时返回零。 */
@@ -365,5 +795,20 @@ int main() {
     checkReversals();
     checkCoarseCorner();
     checkEdges();
+    checkOrders<3>();
+    checkOrders<5>();
+    checkOrders<7>();
+    checkMinvo();
+    checkSeams();
+    checkViolations();
+    checkLargeHull();
+    checkWideFieldBounds();
+    checkHornerOverflow();
+    checkDeferredClearance();
+    checkPartialProof();
+    checkWitnessRounding();
+    checkFailedPeak();
+    checkFieldDeadline();
+    checkFailureMessages();
     return 0;
 }

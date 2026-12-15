@@ -1,4 +1,5 @@
 #include <SmoothUnion/SmoothUnion.hpp>
+#include <SplineTrajectory/SplineConvexHull.hpp>
 
 /** @brief 只通过安装目标创建原始球地图并查询走廊。 @return 安装头和接口可用时返回零。 */
 int main() {
@@ -10,5 +11,11 @@ int main() {
         return 1;
     }
     const auto initial = initializeSpline<5>(result.corridor);
-    return initial && initial.feasible && initial.spline.isValid() ? 0 : 2;
+    if (!initial || !initial.feasible || !initial.spline.isValid()) {
+        return 2;
+    }
+    SplineHullCertOptions options;
+    options.basis = SplineTrajectory::ConvexHullBasis::MINVO;
+    const auto cert = certifySplineHull(result.corridor, initial.spline.polynomial(), options);
+    return cert && cert.polytope_certified && cert.field_certified ? 0 : 3;
 }

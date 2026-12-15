@@ -2,16 +2,9 @@ cmake_minimum_required(VERSION 3.16)
 project(SmoothUnion VERSION 1.0.0 LANGUAGES CXX)
 
 find_package(Eigen3 3.3 REQUIRED NO_MODULE)
-if(NOT SMOOTH_UNION_SPLINE_INCLUDE_DIR)
-    find_path(SMOOTH_UNION_SPLINE_INCLUDE_DIR SplineTrajectory/SplineTrajectory.hpp
-        PATHS "${CMAKE_CURRENT_SOURCE_DIR}/../../gcopter/include" NO_DEFAULT_PATH)
-endif()
-if(NOT SMOOTH_UNION_SPLINE_INCLUDE_DIR)
-    find_path(SMOOTH_UNION_SPLINE_INCLUDE_DIR SplineTrajectory/SplineTrajectory.hpp)
-endif()
-if(NOT EXISTS "${SMOOTH_UNION_SPLINE_INCLUDE_DIR}/SplineTrajectory/SplineTrajectory.hpp")
-    message(FATAL_ERROR "Set SMOOTH_UNION_SPLINE_INCLUDE_DIR to the directory containing SplineTrajectory/SplineTrajectory.hpp")
-endif()
+include(cmake/SplineDependency.cmake)
+_smooth_union_find_spline()
+
 add_library(SmoothUnion INTERFACE)
 add_library(SmoothUnion::SmoothUnion ALIAS SmoothUnion)
 target_compile_features(SmoothUnion INTERFACE cxx_std_20)
@@ -31,7 +24,10 @@ write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/SmoothUnionConfigV
 install(TARGETS SmoothUnion EXPORT SmoothUnionTargets)
 install(DIRECTORY include/ DESTINATION include)
 install(FILES "${SMOOTH_UNION_SPLINE_INCLUDE_DIR}/SplineTrajectory/SplineTrajectory.hpp"
+    "${SMOOTH_UNION_SPLINE_INCLUDE_DIR}/SplineTrajectory/SplineConvexHull.hpp"
     DESTINATION include/SmoothUnion/vendor/SplineTrajectory)
+install(FILES "${SMOOTH_UNION_SPLINE_NOTICES_FILE}"
+    DESTINATION share/SmoothUnion RENAME THIRD_PARTY_NOTICES.md)
 install(FILES LICENSE DESTINATION share/SmoothUnion)
 install(EXPORT SmoothUnionTargets NAMESPACE SmoothUnion:: DESTINATION "${package_dir}")
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/SmoothUnionConfig.cmake"
@@ -58,11 +54,17 @@ if(BUILD_TESTING AND SMOOTH_UNION_BUILD_TESTING)
     add_test(NAME smooth_union_install COMMAND ${CMAKE_COMMAND} --install
         "${CMAKE_CURRENT_BINARY_DIR}" --prefix "${prefix}")
     set_tests_properties(smooth_union_install PROPERTIES FIXTURES_SETUP smooth_union_package)
+    add_test(NAME smooth_union_dependencies COMMAND ${CMAKE_COMMAND}
+        "-Dmodule=${CMAKE_CURRENT_SOURCE_DIR}" "-Dwork=${CMAKE_CURRENT_BINARY_DIR}/dependency-test"
+        "-Dnotices=${SMOOTH_UNION_SPLINE_NOTICES_FILE}" "-Dprefix=${prefix}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/dependencies.cmake")
+    set_tests_properties(smooth_union_dependencies PROPERTIES FIXTURES_REQUIRED smooth_union_package)
     add_test(NAME smooth_union_consumer COMMAND ${CMAKE_CTEST_COMMAND} --build-and-test
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/consumer" "${CMAKE_CURRENT_BINARY_DIR}/consumer"
         --build-generator "${CMAKE_GENERATOR}" --build-config $<CONFIG>
         --build-options "-DSmoothUnion_DIR=${prefix}/${package_dir}"
         "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}" "-DCMAKE_BUILD_TYPE=$<CONFIG>"
+        "-DCMAKE_CXX_FLAGS=${CMAKE_CXX_FLAGS}"
         --test-command smooth_consumer)
     set_tests_properties(smooth_union_consumer PROPERTIES FIXTURES_REQUIRED smooth_union_package)
 endif()
