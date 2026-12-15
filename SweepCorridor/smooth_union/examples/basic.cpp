@@ -18,5 +18,20 @@ int main() {
     }
     const auto jet = result.corridor.query({-2, -3, 0});
     std::cout << "field = " << jet.value << ", gradient = " << jet.gradient.transpose() << '\n';
+    SplineTrajectory::BoundaryConditions<3> boundary;
+    boundary.start_velocity = {0.5, 0, 0};
+    SplineInitOptions init;
+    init.nominal_speed = 3.0;
+    const auto initial = initializeSpline<5>(result.corridor, boundary, init);
+    if (!initial) {
+        std::cerr << statusName(initial.status) << " " << initial.message << '\n';
+        return 3;
+    }
+    std::cout << "segments = " << initial.spline.numSegments() << ", duration = "
+              << initial.spline.duration() << " s, sampled max phi = " << initial.max_phi << " m\n";
+    if (!initial.feasible) {
+        std::cerr << initial.message << '\n';
+        return 4;
+    }
     return 0;
 }

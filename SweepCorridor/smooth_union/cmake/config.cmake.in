@@ -1,4 +1,10 @@
 @PACKAGE_INIT@
+set(SmoothUnion_SPLINE_HEADER "${PACKAGE_PREFIX_DIR}/include/SmoothUnion/vendor/SplineTrajectory/SplineTrajectory.hpp")
+if(NOT EXISTS "${SmoothUnion_SPLINE_HEADER}")
+    set(SmoothUnion_FOUND FALSE)
+    set(SmoothUnion_NOT_FOUND_MESSAGE "Missing bundled spline header: ${SmoothUnion_SPLINE_HEADER}")
+    return()
+endif()
 include(CMakeFindDependencyMacro)
 find_dependency(Eigen3 3.3 NO_MODULE)
 include("${CMAKE_CURRENT_LIST_DIR}/SmoothUnionTargets.cmake")

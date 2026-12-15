@@ -2,11 +2,23 @@ cmake_minimum_required(VERSION 3.16)
 project(SmoothUnion VERSION 1.0.0 LANGUAGES CXX)
 
 find_package(Eigen3 3.3 REQUIRED NO_MODULE)
+if(NOT SMOOTH_UNION_SPLINE_INCLUDE_DIR)
+    find_path(SMOOTH_UNION_SPLINE_INCLUDE_DIR SplineTrajectory/SplineTrajectory.hpp
+        PATHS "${CMAKE_CURRENT_SOURCE_DIR}/../../gcopter/include" NO_DEFAULT_PATH)
+endif()
+if(NOT SMOOTH_UNION_SPLINE_INCLUDE_DIR)
+    find_path(SMOOTH_UNION_SPLINE_INCLUDE_DIR SplineTrajectory/SplineTrajectory.hpp)
+endif()
+if(NOT EXISTS "${SMOOTH_UNION_SPLINE_INCLUDE_DIR}/SplineTrajectory/SplineTrajectory.hpp")
+    message(FATAL_ERROR "Set SMOOTH_UNION_SPLINE_INCLUDE_DIR to the directory containing SplineTrajectory/SplineTrajectory.hpp")
+endif()
 add_library(SmoothUnion INTERFACE)
 add_library(SmoothUnion::SmoothUnion ALIAS SmoothUnion)
 target_compile_features(SmoothUnion INTERFACE cxx_std_20)
 target_include_directories(SmoothUnion INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<BUILD_INTERFACE:${SMOOTH_UNION_SPLINE_INCLUDE_DIR}>
+    $<INSTALL_INTERFACE:include/SmoothUnion/vendor>
     $<INSTALL_INTERFACE:include>)
 target_link_libraries(SmoothUnion INTERFACE Eigen3::Eigen)
 
@@ -18,6 +30,8 @@ write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/SmoothUnionConfigV
     VERSION ${PROJECT_VERSION} COMPATIBILITY SameMajorVersion)
 install(TARGETS SmoothUnion EXPORT SmoothUnionTargets)
 install(DIRECTORY include/ DESTINATION include)
+install(FILES "${SMOOTH_UNION_SPLINE_INCLUDE_DIR}/SplineTrajectory/SplineTrajectory.hpp"
+    DESTINATION include/SmoothUnion/vendor/SplineTrajectory)
 install(FILES LICENSE DESTINATION share/SmoothUnion)
 install(EXPORT SmoothUnionTargets NAMESPACE SmoothUnion:: DESTINATION "${package_dir}")
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/SmoothUnionConfig.cmake"
@@ -38,6 +52,7 @@ if(BUILD_TESTING AND SMOOTH_UNION_BUILD_TESTING)
     endfunction()
     smooth_union_test(smooth_union_tests tests/smooth_union_tests.cpp tests/smooth_union_odr.cpp)
     smooth_union_test(smooth_union_map_tests tests/obstacle_map_tests.cpp)
+    smooth_union_test(spline_init_tests tests/spline_init_tests.cpp)
     smooth_union_test(smooth_union_basic examples/basic.cpp)
     set(prefix "${CMAKE_CURRENT_BINARY_DIR}/consumer-install")
     add_test(NAME smooth_union_install COMMAND ${CMAKE_COMMAND} --install

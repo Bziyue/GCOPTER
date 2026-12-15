@@ -6,5 +6,9 @@ int main() {
     const auto map = ObstacleMap::fromSpheres({{{0, 2, 0}, 0.5}});
     const Bounds bounds{Vec3::Constant(-5), Vec3::Constant(5)};
     const auto result = Generator().generate({{-2, 0, 0}, {2, 0, 0}}, map, bounds);
-    return result && audit(result.corridor, map, bounds, {}) && result.corridor.contains(Vec3::Zero()) ? 0 : 1;
+    if (!result || !audit(result.corridor, map, bounds, {}) || !result.corridor.contains(Vec3::Zero())) {
+        return 1;
+    }
+    const auto initial = initializeSpline<5>(result.corridor);
+    return initial && initial.feasible && initial.spline.isValid() ? 0 : 2;
 }

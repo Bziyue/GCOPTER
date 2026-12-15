@@ -1,8 +1,10 @@
 # SmoothUnion 光滑并集场
 
-仅依赖 Eigen 3.3+ 的 C++20 头文件库。给定种子折线、原始障碍和世界边界，生成带连续安全证书的凸体集合、全局 C² 标量场与解析梯度，以及分段三次引导线。坐标、半径和净空均以米为单位。
+依赖 Eigen 3.3+ 与 SplineTrajectory 的 C++20 头文件库。给定种子折线、原始障碍和世界边界，生成带连续安全证书的凸体集合、全局 C² 标量场与解析梯度，以及分段三次引导线。坐标、半径和净空均以米为单位。
 
 ## 独立构建与安装
+
+构建时默认使用本仓库的 `gcopter/include/SplineTrajectory/SplineTrajectory.hpp`。单独取出模块时，可通过 `-DSMOOTH_UNION_SPLINE_INCLUDE_DIR=/path/to/include` 指向含有 `SplineTrajectory/SplineTrajectory.hpp` 的目录。安装时自动将该头文件放入安装前缀的 `include/SmoothUnion/vendor/SplineTrajectory/` 以避免与其他安装冲突，下游只需另备 Eigen。
 
 在本目录运行以下命令。测试包含跨翻译单元链接、数值与实体回归、示例和仅使用安装包的外部项目。
 
@@ -38,6 +40,57 @@ if (result && su::audit(result.corridor, map, world, options)) {
     const su::FieldJet jet = corridor.query(seed.front());
     const bool inside = corridor.contains(seed.front());  // 等价于 jet.value <= 0
     const auto& curves = corridor.spine();
+}
+```
+
+## 居中骨架与样条初值
+
+只需包含 `<SmoothUnion/SmoothUnion.hpp>`。用 `initializeSpline<3>(corridor)`、`initializeSpline<5>(corridor)` 或 `initializeSpline<7>(corridor)` 直接取得静止边界初值。也可传入物理边界导数和参数，示例中的 `corridor` 为已生成的非空走廊。
+
+```cpp
+SplineTrajectory::BoundaryConditions<3> boundary;
+boundary.start_velocity = {0.5, 0, 0};
+SmoothUnion::SplineInitOptions init;
+init.nominal_speed = 3.0;
+init.safety_margin = 0.02;
+const auto initial = SmoothUnion::initializeSpline<5>(corridor, boundary, init);
+if (!initial) {
+    std::cerr << initial.message << '\n';
+    return 1;
+}
+std::cout << initial.spline.duration() << " s, max phi = " << initial.max_phi << " m\n";
+if (!initial.feasible) {
+    std::cerr << initial.message << '\n';
+}
+```
+
+`SplineOfOrder<Order>` 映射到 `SplineTrajectory` 的三维插值样条，首末位置精确取自引导线。边界类型统一为 `SplineTrajectory::BoundaryConditions<3>`，各阶只约束对应的导数。时间原点为零，时长以秒计。
+
+| Order | 样条 | 端点约束 | 平滑能量 |
+|---|---|---|---|
+| 3 | `CubicSplineND<3>` | 速度 | 加速度平方积分 |
+| 5 | `QuinticSplineND<3>` | 速度、加速度 | 加加速度平方积分 |
+| 7 | `SepticSplineND<3>` | 速度、加速度、加加速度 | 四阶导数平方积分 |
+
+- 单独调用 `buildCenteredPath(corridor, init.centering)` 可获得 `points`、累计 `arc_lengths`、逐点 `clearances`、`total_length` 及 `elapsed_ms`。默认按约 0.45 m 弧长重采样。16 轮迭代叠加法平面负梯度与弦长加权平滑，深度达到 0.75 m 后停止居中推力，后半程逐渐减弱推力以抑制摆动。每步回溯满足 Φ新 ≤ max(Φ旧, −0.02 m)。原本更浅的点允许保留原深度，首尾始终固定。
+- 按场深度、累计转角和阶数估算分段需求，沿骨架按等代价分布初始节点。默认目标弧长 0.8–4.5 m，转角尺度 0.55 rad，相邻初始弧长比不超过 2。总长过短或上下限无法同时满足时优先保证上限。段数是几何启发式选择，没有全局最优保证。
+- 名义速度默认 3 m/s，转弯减速，端点按给定速度与加速度调整时长。固定总时间，沿相应能量的时长梯度做至多三轮回溯下降。随后仅在过冲段插入骨架弧长中点并平分时长，最多 4 轮。局部细分优先恢复可行性，可能低于初始最短段长或超出初始邻段比。
+- 返回的 `waypoints` 含首尾共 N+1 个点，`durations` 含 N 个正时长。`max_phi` 与 `min_clearance = -max_phi` 来自最后一轮校验，默认每段 10 等分，检查端点与段内位置，并对场值导数由正变负的区间二分寻找局部峰值。利用 1-Lipschitz 性质和速度 Bernstein 控制向量上界，对仍可能越界的区间再做至多六层二分采样。`median_clearance` 统计各段等时网格上的 −Φ，共用节点只记一次。场深度与建图净空含义不同。
+- **请分别检查构造状态与采样可行性。** `bool(initial)` 表示样条有效，`feasible` 表示实测 `max_phi <= -init.safety_margin`，默认要求 Φ ≤ 0。离散检查无法证明任意两样本间的连续安全性，执行轨迹前仍需独立验证。若固定端点无法达到目标深度、边界导数导致过冲或细分触及上限，保留有效样条并给出诊断。初次分段超过 160 段上限返回 `Capacity`。非法输入、超时与数值失败均不发布部分样条。居中时限默认 50 ms，包含居中的总时限默认 100 ms。
+
+### 传给 SplineOptimizer
+
+需要优化器时，调用方另行提供仓库的 `gcopter/include` 并包含 `<SplineTrajectory/SplineOptimizer.hpp>`。独立安装包只附带样条求解头文件。以下代码接续上面的五阶示例，直接使用样条持有的航点矩阵。
+
+```cpp
+using Spline = SmoothUnion::SplineOfOrder<5>;
+SplineTrajectory::SplineProblem<Spline> problem;
+problem.durations = initial.durations;
+problem.waypoints = initial.spline.waypoints();
+problem.boundary = initial.spline.boundary();
+SplineTrajectory::SplineOptimizer<Spline> optimizer;
+if (!optimizer.prepare(problem)) {
+    return 2;
 }
 ```
 
