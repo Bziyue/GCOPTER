@@ -129,6 +129,54 @@ Visualization Manager:
       Durability Policy: Transient Local
       Reliability Policy: Reliable
       History Policy: Keep Last
+  - Class: rviz_default_plugins/Path
+    Name: Smooth union spline 3
+    Enabled: false
+    Value: false
+    Color: 0; 150; 199
+    Alpha: 1.0
+    Line Style: Billboards
+    Line Width: 0.06
+    Buffer Length: 1
+    Pose Style: None
+    Topic:
+      Value: /direct_demo/smooth_union_spline_3
+      Depth: 1
+      Durability Policy: Transient Local
+      Reliability Policy: Reliable
+      History Policy: Keep Last
+  - Class: rviz_default_plugins/Path
+    Name: Smooth union spline 5
+    Enabled: false
+    Value: false
+    Color: 12; 107; 75
+    Alpha: 1.0
+    Line Style: Billboards
+    Line Width: 0.06
+    Buffer Length: 1
+    Pose Style: None
+    Topic:
+      Value: /direct_demo/smooth_union_spline_5
+      Depth: 1
+      Durability Policy: Transient Local
+      Reliability Policy: Reliable
+      History Policy: Keep Last
+  - Class: rviz_default_plugins/Path
+    Name: Smooth union spline 7
+    Enabled: false
+    Value: false
+    Color: 138; 43; 226
+    Alpha: 1.0
+    Line Style: Billboards
+    Line Width: 0.06
+    Buffer Length: 1
+    Pose Style: None
+    Topic:
+      Value: /direct_demo/smooth_union_spline_7
+      Depth: 1
+      Durability Policy: Transient Local
+      Reliability Policy: Reliable
+      History Policy: Keep Last
   - Class: rviz_default_plugins/MarkerArray
     Name: FIRI corridor
     Enabled: true

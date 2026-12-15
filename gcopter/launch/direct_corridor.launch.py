@@ -31,6 +31,7 @@ def setup(context):
                    max_radius=1.5, corridor_budget_ms=1000.,
                    local_range=float(LaunchConfiguration('local_range').perform(context)),
                    local_progress=7.0,
+                   spline_order=int(LaunchConfiguration('spline_order').perform(context)),
                    output_dir=LaunchConfiguration('output_dir').perform(context))
     return [
         Node(package='mockamap', executable='mockamap_node', name='mockamap_node',
@@ -51,6 +52,7 @@ def generate_launch_description():
         DeclareLaunchArgument('height_mode', default_value='fixed'),
         DeclareLaunchArgument('search_timeout', default_value='0.5'),
         DeclareLaunchArgument('local_range', default_value='3.0'),
+        DeclareLaunchArgument('spline_order', default_value='5'),
         DeclareLaunchArgument('rviz', default_value='true'),
         DeclareLaunchArgument('output_dir', default_value='/tmp/gcopter_direct_demo'),
         OpaqueFunction(function=setup),

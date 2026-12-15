@@ -102,16 +102,44 @@ auto generateSafely(Generate generate) {
 }
 
 /**
- * @brief 按段内相对秒采样通过双认证的五阶样条，接缝只输出一次。
+ * @brief 判断初始样条阶数是否为受支持的 3、5、7 阶。
+ * @param order 待校验的多项式阶数。
+ * @return 为 3、5 或 7 时返回真。
+ */
+bool isSupportedSplineOrder(int order) {
+    return order == 3 || order == 5 || order == 7;
+}
+
+/**
+ * @brief 将受支持的样条阶数（3、5、7）映射为固定槽位下标（0、1、2）。
+ * @param order 合法的多项式阶数（3、5 或 7）。
+ * @return 对应的数组下标；非法阶数回退返回五阶槽位 1。
+ */
+std::size_t splineOrderSlot(int order) {
+    if (order == 3) {
+        return 0;
+    }
+    if (order == 7) {
+        return 2;
+    }
+    return 1;
+}
+
+/**
+ * @brief 按指定阶数采样通过双认证的初始样条，接缝只输出一次。
+ * @tparam Order 多项式次数，支持 3、5、7。
  * @param[in] corridor 与地图同一世界系的只读走廊。
  * @return 自有世界坐标点列（米），初始化失败或未获证时返回主单元保护折线，空走廊返回空列。
  */
-std::vector<Vec3> sampleGuide(const SmoothUnion::Corridor& corridor) {
+template <int Order>
+std::vector<Vec3> sampleInitialSpline(const SmoothUnion::Corridor& corridor) {
     if (corridor.empty()) {
         return {};
     }
+
+    // 初始化失败或未通过连续认证时，回退至主单元保护折线以保证可视化不消失。
     std::vector<Vec3> guide{corridor.cells().front().first};
-    const auto initial = SmoothUnion::initializeSpline<5>(corridor);
+    const auto initial = SmoothUnion::initializeSpline<Order>(corridor);
     if (!initial || !initial.feasible) {
         for (std::size_t index = 0; index < corridor.primaryCellCount(); ++index) {
             guide.push_back(corridor.cells()[index].last);
@@ -120,7 +148,6 @@ std::vector<Vec3> sampleGuide(const SmoothUnion::Corridor& corridor) {
     }
 
     // 按弦长控制显示密度，段末使用精确航点避免求值舍入偏移。
-
     constexpr double spacing_m = 0.1;
     constexpr double min_steps = 8;
     constexpr double max_steps = 128;
@@ -166,6 +193,7 @@ class DirectDemo final : public rclcpp::Node {
     search_range_ = declare_parameter<double>("search_range", 2.);
     height_mode_ = declare_parameter<std::string>("height_mode", "fixed");
     height_ = declare_parameter<double>("height", 2.5);
+    spline_order_ = declare_parameter<int>("spline_order", 5);
     if (!bounds_.lower.allFinite() || !bounds_.upper.allFinite() ||
         (bounds_.upper.array() <= bounds_.lower.array()).any() ||
         !std::isfinite(resolution_) || resolution_ <= 0 ||
@@ -177,6 +205,9 @@ class DirectDemo final : public rclcpp::Node {
         (height_mode_ != "fixed" && height_mode_ != "arrow"))
       throw std::invalid_argument(
           "invalid demo geometry/search/height parameters");
+    if (!isSupportedSplineOrder(spline_order_)) {
+      throw std::invalid_argument("spline_order must be 3, 5, or 7");
+    }
     const Vec3 dimensions =
         ((bounds_.upper - bounds_.lower) / resolution_).array().ceil().matrix();
     if (dimensions.prod() > 10000000)
@@ -199,6 +230,13 @@ class DirectDemo final : public rclcpp::Node {
     corridor_pub_ = create_publisher<Markers>("~/corridor", qos);
     smooth_pub_ = create_publisher<Markers>("~/smooth_union_corridor", qos);
     guide_pub_ = create_publisher<nav_msgs::msg::Path>("~/smooth_union_guide", qos);
+    spline_pubs_[0] = create_publisher<nav_msgs::msg::Path>("~/smooth_union_spline_3", qos);
+    spline_pubs_[1] = create_publisher<nav_msgs::msg::Path>("~/smooth_union_spline_5", qos);
+    spline_pubs_[2] = create_publisher<nav_msgs::msg::Path>("~/smooth_union_spline_7", qos);
+    param_cb_ = add_on_set_parameters_callback(
+        [this](const std::vector<rclcpp::Parameter>& params) {
+            return onParametersSet(params);
+        });
     sections_pub_ = create_publisher<Markers>("~/cross_sections", qos);
     map_surface_pub_ = create_publisher<Markers>("~/map_surface", qos);
     selection_pub_ = create_publisher<Markers>("~/selection", qos);
@@ -354,7 +392,13 @@ class DirectDemo final : public rclcpp::Node {
     const auto empty = pathMessage({});
     seed_pub_->publish(empty);
     reference_pub_->publish(empty);
-    publishSafely("clear W guide", [&] { guide_pub_->publish(empty); });
+    publishSafely("clear W guide", [&] {
+        guide_pub_->publish(empty);
+        for (const auto& publisher : spline_pubs_) {
+            publisher->publish(empty);
+        }
+        last_smooth_splines_ = {};
+    });
     controls_pub_->publish(std_msgs::msg::Float64MultiArray());
     metrics_pub_->publish(std_msgs::msg::String());
   }
@@ -627,7 +671,12 @@ class DirectDemo final : public rclcpp::Node {
             if (mesh.points.empty()) {
                 throw std::runtime_error("empty zero isosurface");
             }
-            const auto guide = sampleGuide(smooth.corridor);
+            // 同步采样 3/5/7 阶初始样条供 RViz 同屏对比，主 guide 话题输出当前选中阶数。
+            std::array<std::vector<Vec3>, 3> sampled_splines{
+                sampleInitialSpline<3>(smooth.corridor),
+                sampleInitialSpline<5>(smooth.corridor),
+                sampleInitialSpline<7>(smooth.corridor)};
+            const auto& guide = sampled_splines[splineOrderSlot(spline_order_)];
             writePoints(dir / "w_guide.xyz", guide);
             auto path = pathMessage(guide);
             mesh.header = path.header;
@@ -635,6 +684,10 @@ class DirectDemo final : public rclcpp::Node {
             surface.markers.push_back(std::move(mesh));
             smooth_pub_->publish(surface);
             guide_pub_->publish(path);
+            for (std::size_t slot = 0; slot < spline_pubs_.size(); ++slot) {
+                spline_pubs_[slot]->publish(pathMessage(sampled_splines[slot]));
+            }
+            last_smooth_splines_ = std::move(sampled_splines);
             w_triangles = surface.markers.front().points.size() / 3;
         });
         if (!published) {
@@ -643,7 +696,14 @@ class DirectDemo final : public rclcpp::Node {
             }
             w_status = "RENDER_FAILED";
             clearMarkers(smooth_pub_);
-            publishSafely("clear W guide", [&] { guide_pub_->publish(pathMessage({})); });
+            publishSafely("clear W guide", [&] {
+                const auto empty = pathMessage({});
+                guide_pub_->publish(empty);
+                for (const auto& publisher : spline_pubs_) {
+                    publisher->publish(empty);
+                }
+                last_smooth_splines_ = {};
+            });
             publishSafely("remove W guide", [&] { fs::remove(dir / "w_guide.xyz"); });
         }
     }
@@ -846,8 +906,55 @@ class DirectDemo final : public rclcpp::Node {
     for(const auto& p:firi.edges)edges.points.push_back(point(p));
     markers.markers.push_back(std::move(edges));firi_pub_->publish(markers);
   }
+  /**
+   * @brief 运行期校验并响应 spline_order 参数变更，合法切换后立即刷新主 guide 话题。
+   * @param[in] params 待设置的 ROS 2 参数列表。
+   * @return 校验结果；spline_order 不为 3、5、7 时拒绝修改。
+   */
+  rcl_interfaces::msg::SetParametersResult onParametersSet(
+      const std::vector<rclcpp::Parameter>& params) {
+    rcl_interfaces::msg::SetParametersResult result;
+    result.successful = true;
+    int next_order = spline_order_;
+    bool order_changed = false;
+    for (const auto& param : params) {
+      if (param.get_name() != "spline_order") {
+        continue;
+      }
+      if (param.get_type() != rclcpp::ParameterType::PARAMETER_INTEGER) {
+        result.successful = false;
+        result.reason = "spline_order must be an integer (3, 5, or 7)";
+        return result;
+      }
+      const int candidate = static_cast<int>(param.as_int());
+      if (!isSupportedSplineOrder(candidate)) {
+        result.successful = false;
+        result.reason = "spline_order must be 3, 5, or 7";
+        return result;
+      }
+      next_order = candidate;
+      order_changed = true;
+    }
+
+    // 已有缓存样条时直接按新阶数重发主话题，无需重新点击起终点。
+    if (order_changed) {
+      spline_order_ = next_order;
+      const auto& cached = last_smooth_splines_[splineOrderSlot(spline_order_)];
+      if (!cached.empty()) {
+        publishSafely("republish W guide", [&] {
+          guide_pub_->publish(pathMessage(cached));
+        });
+      }
+    }
+    return result;
+  }
+
   rclcpp::Publisher<Markers>::SharedPtr smooth_pub_, firi_pub_;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr guide_pub_;
+  std::array<rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr, 3> spline_pubs_;
+  std::array<std::vector<Vec3>, 3> last_smooth_splines_;
+  rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_cb_;
+  int spline_order_ = 5;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr comparison_pub_;
   std::string frame_, height_mode_;
   double resolution_, height_, reference_clearance_, search_timeout_,
